@@ -1,0 +1,3 @@
+name = "chamfer"
+description = "Cantos cortados em diagonal."
+margins = [0, 0, 0, 0]

@@ -1,0 +1,70 @@
+# Layer 2 example: a long-running process (Python) that mounts Google Drive with rclone and registers
+# the mounted folder in the sidebar "Network" section. Gaveta works with real paths, hence a mount.
+# Requirements: rclone with a Drive remote already created (`rclone config`) and FUSE (fusermount).
+id          = "google-drive"
+name        = "@name"
+description = "@description"
+author      = "Gaveta"
+version     = "1.0.0"
+api_version = 1
+permissions = ["run_commands", "network", "notify", "sidebar"]
+
+[process]
+command         = "python3 main.py"
+startup_timeout = 10
+
+# Actions handled by the process (handler = "process"): they show in the Plugins menu and the background menu.
+[[menu]]
+id        = "mount"
+label     = "@menu_mount"
+icon      = "folder-remote"
+handler   = "process"
+where     = ["menubar", "background"]
+selection = "none"
+
+[[menu]]
+id        = "unmount"
+label     = "@menu_unmount"
+icon      = "media-eject"
+handler   = "process"
+where     = ["menubar", "background"]
+selection = "none"
+
+[[setting]]
+key         = "remote"
+type        = "text"
+label       = "@set_remote"
+description = "@set_remote_desc"
+default     = "gdrive"
+placeholder = "gdrive"
+
+[[setting]]
+key     = "mount_point"
+type    = "folder"
+label   = "@set_mount"
+default = "~/GoogleDrive"
+
+[[setting]]
+key     = "cache_mode"
+type    = "choice"
+label   = "@set_cache"
+default = "writes"
+choices = [
+  { value = "off",     label = "@cache_off" },
+  { value = "minimal", label = "@cache_minimal" },
+  { value = "writes",  label = "@cache_writes" },
+  { value = "full",    label = "@cache_full" },
+]
+
+[[setting]]
+key     = "auto_mount"
+type    = "switch"
+label   = "@set_auto"
+default = true
+
+[[setting]]
+key         = "extra_args"
+type        = "text"
+label       = "@set_extra"
+description = "@set_extra_desc"
+default     = ""

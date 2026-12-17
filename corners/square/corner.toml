@@ -1,0 +1,3 @@
+name = "square"
+description = "Cantos retos (sem arredondamento)."
+margins = [0, 0, 0, 0]

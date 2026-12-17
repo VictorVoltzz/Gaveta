@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=Gaveta
+GenericName=File Manager
+GenericName[pt_BR]=Gerenciador de arquivos
+Comment=Fast GTK4 file manager
+Comment[pt_BR]=Gerenciador de arquivos rápido em GTK4
+Exec=gaveta %U
+Icon=dev.VictorVoltzz.Gaveta
+Terminal=false
+StartupNotify=true
+StartupWMClass=dev.VictorVoltzz.Gaveta
+Categories=System;FileTools;FileManager;Utility;
+MimeType=inode/directory;
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Name[pt_BR]=Nova janela
+Exec=gaveta

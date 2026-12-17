@@ -1,0 +1,3 @@
+name = "sphere"
+description = "Cantos esféricos (orelha de Mickey)."
+margins = [10, 10, 10, 10]

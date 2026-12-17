@@ -1,0 +1,8 @@
+/target
+*.zip
+.npmrc
+# Internal handoff document, not part of the public repository
+/HANDOFF.md
+
+/dist
+/packaging/.tools

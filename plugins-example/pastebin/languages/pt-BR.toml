@@ -1,0 +1,6 @@
+name = "Pastebin"
+description = "Envia o arquivo de texto selecionado para um pastebin e copia o link."
+menu_send = "Enviar para o Pastebin"
+set_server = "Servidor"
+set_server_desc = "Endereço do pastebin (recebe o conteúdo por POST e devolve o link)."
+set_max = "Tamanho máximo (KB)"

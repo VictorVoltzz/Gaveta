@@ -1,0 +1,3 @@
+name = "heart"
+description = "Naipe de copas (coração)."
+margins = [10, 10, 10, 10]

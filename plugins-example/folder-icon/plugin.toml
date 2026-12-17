@@ -1,0 +1,27 @@
+# Layer 1 example (manifest only, no code): changes the icon and adds emblems to folders by name, glob or path.
+id          = "folder-icon"
+name        = "@name"
+description = "@description"
+author      = "Gaveta"
+version     = "1.0.0"
+api_version = 1
+permissions = []
+
+# A folder named "Projects": custom icon (the plugin's SVG) and a favorite emblem.
+[[folder_rule]]
+match   = "name"
+pattern = "Projects"
+icon    = "icons/projects.svg"
+emblems = ["emblem-favorite"]
+
+# Any folder whose name starts with "backup-": just an emblem (the icon stays the theme's).
+[[folder_rule]]
+match   = "glob"
+pattern = "backup-*"
+emblems = ["emblem-synchronizing"]
+
+# Exact path (~ works): the user's Downloads folder gets an emblem.
+[[folder_rule]]
+match   = "path"
+pattern = "~/Downloads"
+emblems = ["emblem-downloads"]

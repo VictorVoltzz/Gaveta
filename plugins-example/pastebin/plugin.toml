@@ -1,0 +1,36 @@
+# Layer 1 example: a menu action that runs a script; stdout sends commands back to Gaveta.
+id          = "pastebin"
+name        = "@name"
+description = "@description"
+author      = "Gaveta"
+version     = "1.0.0"
+api_version = 1
+# run_commands: runs the script · read_selection: receives the selected file · network: informational only
+# clipboard/notify: allow the `clipboard:` and `notify:` lines on stdout
+permissions = ["run_commands", "read_selection", "network", "clipboard", "notify"]
+
+[[menu]]
+id        = "send"
+label     = "@menu_send"
+icon      = "send-to"
+command   = "./send.sh %F"
+where     = ["context", "menubar"]
+selection = "single"
+types     = ["text/*", ".log", ".md", ".py", ".sh", ".json", ".toml"]
+timeout   = 60
+
+[[setting]]
+key         = "server"
+type        = "text"
+label       = "@set_server"
+description = "@set_server_desc"
+default     = "https://paste.rs"
+
+[[setting]]
+key     = "max_kb"
+type    = "number"
+label   = "@set_max"
+default = 512
+min     = 1
+max     = 10240
+step    = 1
