@@ -1,0 +1,76 @@
+name: Release
+
+# Builds the .deb and the AppImage and publishes them as a GitHub release
+# named after the Cargo.toml version, if that release does not exist yet.
+# Pushing a version bump to main is enough to cut a new release.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version and check for an existing release
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release v$VERSION already exists; nothing to do."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install build dependencies
+        if: steps.version.outputs.exists == 'false'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgtk-4-dev file squashfs-tools
+
+      - name: Install Rust
+        if: steps.version.outputs.exists == 'false'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build .deb
+        if: steps.version.outputs.exists == 'false'
+        run: bash packaging/build-deb.sh dist
+
+      - name: Build AppImage
+        if: steps.version.outputs.exists == 'false'
+        run: bash packaging/build-appimage.sh dist
+
+      - name: Publish release
+        if: steps.version.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          cat > /tmp/notes.md <<'NOTES'
+          Gaveta is a GTK4 file manager written in Rust, without libadwaita,
+          so it follows your GTK theme (Cinnamon, Xfce, KDE).
+
+          ## Downloads
+
+          - **Debian/Ubuntu and derivatives:** `gaveta_*.deb`
+            (`sudo apt install ./gaveta_*.deb`, needs GTK >= 4.12)
+          - **Any modern distro:** `Gaveta-*-x86_64.AppImage`
+            (`chmod +x` and run; uses the current static AppImage runtime,
+            so it does not need the old `libfuse2` package)
+          NOTES
+          gh release create "v$VERSION" dist/* \
+            --title "Gaveta $VERSION" \
+            --notes-file /tmp/notes.md
