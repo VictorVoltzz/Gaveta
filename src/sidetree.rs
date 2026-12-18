@@ -93,6 +93,30 @@ impl SideTree {
         b.append(&img);
         b.append(&gtk::Label::builder().label(&name).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build());
         row.set_child(Some(&b));
+        // soltar arquivos sobre a linha copia/move para a pasta; parado sobre ela durante o arrasto,
+        // a linha expande sozinha (se a preferência estiver ligada), como no Nemo
+        {
+            let dest = path.to_path_buf();
+            crate::filednd::install_target(&row, Rc::new(move || Some(dest.clone())), true);
+            let (w, p) = (Rc::downgrade(self), path.to_path_buf());
+            let hover = gtk::DropControllerMotion::new();
+            let timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::default();
+            let t2 = timer.clone();
+            hover.connect_enter(move |_, _, _| {
+                if !crate::settings::Settings::load().expand_rows_on_drag { return; }
+                let (w, p) = (w.clone(), p.clone());
+                *t2.borrow_mut() = Some(glib::timeout_add_local_once(std::time::Duration::from_millis(700), move || {
+                    if let Some(t) = w.upgrade() {
+                        if t.expanded.borrow_mut().insert(p) { t.rebuild(); }
+                    }
+                }));
+            });
+            let t3 = timer.clone();
+            hover.connect_leave(move |_| {
+                if let Some(id) = t3.borrow_mut().take() { id.remove(); }
+            });
+            row.add_controller(hover);
+        }
         self.list.append(&row);
         self.rows.borrow_mut().push(path.to_path_buf());
         if expanded {

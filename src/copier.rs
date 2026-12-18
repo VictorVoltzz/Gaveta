@@ -33,6 +33,7 @@ pub struct Progress {
     pub cancel: AtomicBool,
     pub syncing: AtomicBool, // esperando o disco
     pub downloading: AtomicBool,
+    pub queued: AtomicBool, // esperando a vez na fila de operações
     pub syncfs_needed: AtomicBool, // arquivo pequeno gravado em destino removível/rede, esperando o syncfs final
     pub current: Mutex<String>,
     pub error: Mutex<Option<String>>,
@@ -385,13 +386,47 @@ fn run(srcs: &[PathBuf], dest: &Path, mv: bool, p: &Progress) -> Result<(), Stri
     Ok(())
 }
 
+// Fila de operações de arquivo (como a do Nemo): uma operação por vez, na ordem em que foram pedidas,
+// a menos que "Desativar operação de filas em arquivos" esteja ligado. Sem fila, copiar dois arquivos
+// grandes ao mesmo tempo disputa o mesmo disco e os dois demoram mais.
+static QUEUE: (Mutex<(u64, u64)>, Condvar) = (Mutex::new((0, 0)), Condvar::new()); // (próxima senha, senha da vez)
+
+fn queue_turn(p: &Progress) -> Option<u64> {
+    if crate::settings::Settings::load().disable_file_queue { return None; }
+    let ticket = {
+        let mut q = QUEUE.0.lock().unwrap();
+        let t = q.0;
+        q.0 += 1;
+        t
+    };
+    p.queued.store(true, Relaxed);
+    let mut q = QUEUE.0.lock().unwrap();
+    while q.1 != ticket && !p.cancel.load(Relaxed) {
+        q = QUEUE.1.wait_timeout(q, Duration::from_millis(200)).unwrap().0;
+    }
+    p.queued.store(false, Relaxed);
+    Some(ticket)
+}
+
+fn queue_done(ticket: Option<u64>) {
+    if let Some(t) = ticket {
+        let mut q = QUEUE.0.lock().unwrap();
+        if q.1 == t { q.1 += 1; }
+        QUEUE.1.notify_all();
+    }
+}
+
 pub fn spawn(srcs: Vec<PathBuf>, dest: PathBuf, mv: bool) -> Arc<Progress> {
     let p = Arc::new(Progress::default());
     let pc = p.clone();
     std::thread::spawn(move || {
+        let ticket = queue_turn(&pc);
+        if !pc.cancel.load(Relaxed) {
         if let Err(e) = run(&srcs, &dest, mv, &pc) {
             if !pc.cancel.load(Relaxed) { *pc.error.lock().unwrap() = Some(e); }
         }
+        }
+        queue_done(ticket);
         pc.done.store(true, Relaxed);
     });
     p
@@ -439,7 +474,8 @@ pub fn show(parent: &gtk::Window, title: &str, p: Arc<Progress>, on_done: Rc<dyn
         cur.set_text(&p.current.lock().unwrap());
         let pending = p.pending.lock().unwrap().take();
         if let Some(c) = pending { if !shown.get() { shown.set(true); win.present(); } conflict_dialog(&win, c, p.clone()); }
-        state.set_text(&if p.syncing.load(Relaxed) { crate::i18n::tr("writing_device") }
+        state.set_text(&if p.queued.load(Relaxed) { crate::i18n::tr("queue_waiting") }
+            else if p.syncing.load(Relaxed) { crate::i18n::tr("writing_device") }
             else if p.downloading.load(Relaxed) { crate::i18n::tr("downloading") }
             else { crate::i18n::tr("copying") });
         if p.done.load(Relaxed) {
@@ -840,9 +876,13 @@ pub fn spawn_download(uris: Vec<String>, dest: PathBuf) -> Arc<Progress> {
     let p = Arc::new(Progress::default());
     let pc = p.clone();
     std::thread::spawn(move || {
-        if let Err(e) = run_download(&uris, &dest, &pc) {
-            if !pc.cancel.load(Relaxed) { *pc.error.lock().unwrap() = Some(e); }
+        let ticket = queue_turn(&pc);
+        if !pc.cancel.load(Relaxed) {
+            if let Err(e) = run_download(&uris, &dest, &pc) {
+                if !pc.cancel.load(Relaxed) { *pc.error.lock().unwrap() = Some(e); }
+            }
         }
+        queue_done(ticket);
         pc.done.store(true, Relaxed);
     });
     p

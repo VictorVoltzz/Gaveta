@@ -135,11 +135,14 @@ fn menu_edit(h: &Hooks) -> Vec<Vec<Entry>> {
             e("mn_make_link", "win.make-link", &["insert-link", "emblem-symbolic-link"]).disabled(!any),
             e("rename", "win.rename", &["edit-rename", "document-edit"]).disabled(!any),
         ],
-        vec![
-            e("trash", "win.trash", &["user-trash"]).disabled(!any),
-            e("delete_forever", "win.delete", &["edit-delete"]).disabled(!any),
-            e("mn_empty_trash", "win.empty-trash", &["user-trash-full", "user-trash"]),
-        ],
+        {
+            let mut v = vec![e("trash", "win.trash", &["user-trash"]).disabled(!any)];
+            if crate::settings::Settings::load().show_delete_command {
+                v.push(e("delete_forever", "win.delete", &["edit-delete"]).disabled(!any));
+            }
+            v.push(e("mn_empty_trash", "win.empty-trash", &["user-trash-full", "user-trash"]));
+            v
+        },
         vec![e("prefs", "win.prefs", &["preferences-system", "toolbox"])],
     ]
 }

@@ -3,6 +3,53 @@ use crate::{actions::Action, icon::FileIcon, menu};
 use std::{cell::RefCell, rc::Rc};
 use gtk::{gdk, gio, glib, pango, prelude::*};
 
+// Exibir ▸ "Texto ao lado dos ícones": nome à direita do ícone na grade (como no Nemo).
+pub static TEXT_BESIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// Tamanho das células por modo (Exibir ▸ Tamanho das células): [largura, altura] x
+// [ícones, compacto, lista, texto ao lado]. 0 = automático (zoom/tema); valor definido vence o tema.
+static CELL: std::sync::Mutex<[i32; 8]> = std::sync::Mutex::new([0; 8]);
+pub fn set_cell_sizes(c: &crate::settings::Settings) {
+    *CELL.lock().unwrap() = [c.cell_w_icons, c.cell_h_icons, c.cell_w_compact, c.cell_h_compact,
+        c.cell_w_list, c.cell_h_list, c.cell_w_beside, c.cell_h_beside];
+}
+fn cell_size(mode: usize) -> (i32, i32) {
+    let c = CELL.lock().unwrap();
+    (c[mode * 2], c[mode * 2 + 1])
+}
+fn apply_cell_size(cell: &gtk::Box, mode: usize) {
+    let (w, h) = cell_size(mode);
+    if w >= 64 { cell.set_width_request(w); }
+    if h >= 40 { cell.set_height_request(h); }
+}
+
+// Clique duplo no nome (quando a preferência está ligada) renomeia em vez de abrir: o gesto no rótulo
+// marca este instante e a abertura ignora o clique que vem logo em seguida.
+static SUPPRESS_OPEN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+pub fn suppress_open_now() {
+    SUPPRESS_OPEN.store(glib::monotonic_time(), std::sync::atomic::Ordering::Relaxed);
+}
+pub fn open_suppressed() -> bool {
+    let t = SUPPRESS_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+    t > 0 && glib::monotonic_time() - t < 600_000
+}
+
+// Gesto no rótulo do nome: clique duplo renomeia (se a preferência estiver ligada).
+fn rename_on_label(label: &gtk::Label) {
+    let g = gtk::GestureClick::builder().button(1).build();
+    let weak = label.downgrade();
+    g.connect_pressed(move |_, n, _, _| {
+        if n == 2 && crate::settings::Settings::load().rename_on_double_click_name {
+            suppress_open_now();
+            if let Some(l) = weak.upgrade() {
+                let l2 = l.clone();
+                glib::idle_add_local_once(move || { let _ = l2.activate_action("win.rename", None); });
+            }
+        }
+    });
+    label.add_controller(g);
+}
+
 pub const ATTRS: &str = "standard::name,standard::display-name,standard::type,standard::icon,standard::size,standard::content-type,access::can-execute,standard::is-symlink,thumbnail::path,thumbnail::is-valid,time::modified,time::created,time::access,owner::user,owner::group,unix::mode,standard::symlink-target,metadata::custom-icon,metadata::emblems";
 
 pub fn install_menu(cell: &gtk::Box, icon: &FileIcon, sel: &gtk::MultiSelection, acts: &Rc<RefCell<Vec<Action>>>) {
@@ -157,16 +204,34 @@ pub fn grid_factory(zoom: &gtk::Adjustment, hue: &gtk::Adjustment, sel: &gtk::Mu
     let (zoom, hue, sel0, sel, acts, sctl) = (zoom.clone(), hue.clone(), sel.clone(), sel.clone(), acts.clone(), sctl.clone());
     f.connect_setup(move |_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let beside = TEXT_BESIDE.load(std::sync::atomic::Ordering::Relaxed);
         let icon = FileIcon::new(&zoom, &hue);
         icon.set_halign(gtk::Align::Center); // o mosaico fica no tamanho do ícone, não da célula
-        let label = gtk::Label::builder().ellipsize(pango::EllipsizeMode::Middle).max_width_chars(14).justify(gtk::Justification::Center).build();
+        if beside { icon.set_valign(gtk::Align::Center); }
+        let label = if beside {
+            gtk::Label::builder().ellipsize(pango::EllipsizeMode::Middle).width_chars(16).max_width_chars(16).xalign(0.0).valign(gtk::Align::Center).hexpand(true).build()
+        } else {
+            gtk::Label::builder().ellipsize(pango::EllipsizeMode::Middle).max_width_chars(14).justify(gtk::Justification::Center).build()
+        };
         crate::textstyle::style_label(&label);
-        let cell = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4)
+        if beside { label.set_justify(gtk::Justification::Left); }
+        rename_on_label(&label);
+        let cell = gtk::Box::builder()
+            .orientation(if beside { gtk::Orientation::Horizontal } else { gtk::Orientation::Vertical })
+            .spacing(if beside { 8 } else { 4 })
             .margin_start(6).margin_end(6).margin_top(6).margin_bottom(6).build();
         // largura da célula acompanha o zoom: o GridView recalcula as colunas ao mexer no slider
-        cell.set_width_request(zoom.value() as i32 + 28);
+        // (com o texto ao lado, sobra espaço para o nome à direita do ícone)
+        let extra = if beside { 170 } else { 28 };
+        let mode = if beside { 3 } else { 0 };
+        cell.set_width_request(zoom.value() as i32 + extra);
+        apply_cell_size(&cell, mode);
         let cw = cell.downgrade();
-        zoom.connect_value_changed(move |z| { if let Some(c) = cw.upgrade() { c.set_width_request(z.value() as i32 + 28); } });
+        zoom.connect_value_changed(move |z| {
+            if let Some(c) = cw.upgrade() {
+                if cell_size(mode).0 < 64 { c.set_width_request(z.value() as i32 + extra); }
+            }
+        });
         cell.append(&icon);
         cell.append(&label);
         install_menu(&cell, &icon, &sel, &acts);
@@ -203,6 +268,7 @@ pub fn compact_factory(zoom: &gtk::Adjustment, hue: &gtk::Adjustment, sel: &gtk:
             .max_width_chars(36)
             .ellipsize(pango::EllipsizeMode::End)
             .build();
+        rename_on_label(&label);
         let cell = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(8)
@@ -211,6 +277,7 @@ pub fn compact_factory(zoom: &gtk::Adjustment, hue: &gtk::Adjustment, sel: &gtk:
             .margin_top(4)
             .margin_bottom(4)
             .build();
+        apply_cell_size(&cell, 1);
         cell.append(&icon);
         cell.append(&label);
         install_menu(&cell, &icon, &sel, &acts);
@@ -302,7 +369,11 @@ pub fn name_column(zoom: &gtk::Adjustment, hue: &gtk::Adjustment, sel: &gtk::Mul
         let icon = FileIcon::new_list(&zoom, &hue);
         icon.set_valign(gtk::Align::Center);
         b.append(&icon);
-        b.append(&gtk::Label::builder().xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build());
+        let name_label = gtk::Label::builder().xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build();
+        rename_on_label(&name_label);
+        b.append(&name_label);
+        let (_, h) = cell_size(2);
+        if h >= 40 { b.set_height_request(h); }
         // como na grade e no compacto: arrastar o item, soltar sobre pasta e menu de contexto.
         // Sem isto a visão em lista não tinha drag-and-drop nenhum (parecia "desabilitado" ao filtrar).
         install_menu(&b, &icon, &sel, &acts);
@@ -327,7 +398,8 @@ pub fn name_column(zoom: &gtk::Adjustment, hue: &gtk::Adjustment, sel: &gtk::Mul
         let i = i.downcast_ref::<gtk::ListItem>().unwrap();
         if let Some(icon) = i.child().and_then(|c| c.first_child()).and_downcast::<FileIcon>() { icon.cancel(); }
     });
-    column(&crate::i18n::tr("col_name"), f, 380, name_sorter())
+    let (w, _) = cell_size(2);
+    column(&crate::i18n::tr("col_name"), f, if w >= 64 { w } else { 380 }, name_sorter())
 }
 
 // Arquivos: tamanho. Pastas: quantos itens há dentro (contados em segundo plano, só das linhas visíveis).
@@ -530,7 +602,9 @@ pub fn limit_columns(grid: &gtk::GridView, zoom: &gtk::Adjustment, compact: bool
         let (w, z) = (g.width(), zoom.value() as i32);
         if w > 0 && (w, z) != last.get() {
             last.set((w, z));
-            let cell = if compact { 108 } else { z + 48 }; // largura mínima de uma célula (compacta: estimativa baixa)
+            let beside = TEXT_BESIDE.load(std::sync::atomic::Ordering::Relaxed);
+            let custom = cell_size(if compact { 1 } else if beside { 3 } else { 0 }).0;
+            let cell = if custom >= 64 { custom + 16 } else if compact { 108 } else if beside { z + 190 } else { z + 48 }; // largura mínima de uma célula (compacta: estimativa baixa)
             let cols = (w / cell.max(40)).max(1) as u32 + 1;
             if g.max_columns() != cols { g.set_max_columns(cols); }
         }

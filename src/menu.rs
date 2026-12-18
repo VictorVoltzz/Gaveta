@@ -55,7 +55,9 @@ pub fn disabled_set(cfg: &Settings) -> HashSet<String> {
 }
 
 pub fn apply_cfg(cfg: &Settings) {
-    let (d, m) = (disabled_set(cfg), mode_from(&cfg.context_icons));
+    let (mut d, m) = (disabled_set(cfg), mode_from(&cfg.context_icons));
+    // "Incluir um comando excluir que não utiliza a Lixeira" desligado: some dos menus
+    if !cfg.show_delete_command { d.insert("gaveta:delete".to_string()); }
     CFG.with(|c| *c.borrow_mut() = Cfg { disabled: d, icons: m });
 }
 
@@ -205,7 +207,7 @@ pub fn build_context_menu(cfg: &crate::settings::Settings) -> gtk::gio::Menu {
     let sec_edit = gtk::gio::Menu::new();
     sec_edit.append(Some(&crate::i18n::tr("rename")), Some("win.rename"));
     sec_edit.append(Some(&crate::i18n::tr("move_to_trash")), Some("win.trash"));
-    sec_edit.append(Some(&crate::i18n::tr("delete_permanently")), Some("win.delete"));
+    if cfg.show_delete_command { sec_edit.append(Some(&crate::i18n::tr("delete_permanently")), Some("win.delete")); }
     sec_edit.append(Some(&crate::i18n::tr("compress")), Some("win.compress"));
     sec_edit.append(Some(&crate::i18n::tr("extract")), Some("win.extract"));
     menu.append_section(None, &sec_edit);

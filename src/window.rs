@@ -27,6 +27,7 @@ struct Tab {
     dir: gtk::DirectoryList,
     sel: gtk::MultiSelection,
     grid: gtk::GridView,
+    compact_grid: gtk::GridView,
     stack: gtk::Stack,
     list: gtk::ColumnView,
     sbar: gtk::SearchBar,
@@ -71,6 +72,7 @@ struct Ui {
     clip: RefCell<Option<(Vec<PathBuf>, bool)>>,
     undo_stack: RefCell<Vec<UndoOp>>,
     redo_stack: RefCell<Vec<UndoOp>>,
+    restoring: Cell<bool>, // restaurando a sessão: não regravar as abas pela metade
 }
 
 fn current_group(ui: &Ui) -> Option<Rc<Group>> {
@@ -696,6 +698,54 @@ fn run_in_terminal(p: &Path) {
     let _ = cmd.arg("sh").arg("-c").arg(script).arg(p).current_dir(dir).spawn();
 }
 
+// Arquivo de texto executável (script com bit de execução): a preferência decide executar, visualizar
+// ou perguntar, como no Nemo. Binário executável e .desktop seguem a abertura normal.
+fn is_exec_text(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if p.extension().map_or(false, |e| e == "desktop") { return false; }
+    let Ok(m) = std::fs::metadata(p) else { return false };
+    if !m.is_file() || m.permissions().mode() & 0o111 == 0 { return false; }
+    let ct = openwith::content_type_of(p);
+    ct.starts_with("text/") || ct == "application/x-shellscript" || ct == "application/x-executable-script"
+}
+
+fn launch_default(p: &Path) {
+    let _ = gio::AppInfo::launch_default_for_uri(&gio::File::for_path(p).uri(), gio::AppLaunchContext::NONE);
+}
+
+fn open_file_path(ui: &Rc<Ui>, p: PathBuf) {
+    if !is_exec_text(&p) { launch_default(&p); return; }
+    match Settings::load().exec_text_action.as_str() {
+        "run" => run_in_terminal(&p),
+        "view" => launch_default(&p),
+        _ => {
+            // perguntar: Executar / Visualizar / Cancelar
+            let win = gtk::Window::builder().transient_for(&ui.win).modal(true)
+                .title(i18n::tr("exec_text_title")).default_width(420).resizable(false).build();
+            let root = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12)
+                .margin_start(16).margin_end(16).margin_top(16).margin_bottom(16).build();
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let h = gtk::Label::builder().label(i18n::trf("exec_text_q", &[("name", &name)])).xalign(0.0).wrap(true).build();
+            h.add_css_class("heading");
+            root.append(&h);
+            let btns = gtk::Box::builder().spacing(8).halign(gtk::Align::End).build();
+            let cancel = gtk::Button::with_label(&i18n::tr("cancel"));
+            let view = gtk::Button::with_label(&i18n::tr("exec_view"));
+            let run = gtk::Button::with_label(&i18n::tr("exec_run"));
+            run.add_css_class("suggested-action");
+            { let w = win.clone(); cancel.connect_clicked(move |_| w.close()); }
+            { let (w, p) = (win.clone(), p.clone()); view.connect_clicked(move |_| { w.close(); launch_default(&p); }); }
+            { let w = win.clone(); run.connect_clicked(move |_| { w.close(); run_in_terminal(&p); }); }
+            btns.append(&cancel);
+            btns.append(&view);
+            btns.append(&run);
+            root.append(&btns);
+            win.set_child(Some(&root));
+            win.present();
+        }
+    }
+}
+
 fn selected_paths(t: &Tab) -> Vec<PathBuf> {
     let bits = t.sel.selection();
     (0..bits.size() as u32)
@@ -768,7 +818,21 @@ fn remove_from_favorites(t: &Rc<Tab>, paths: &[PathBuf]) -> bool {
 fn trash_selected(ui: &Rc<Ui>) {
     let Some(t) = current(ui) else { return };
     let paths = selected_paths(&t);
-    if remove_from_favorites(&t, &paths) { return; }
+    if paths.is_empty() || remove_from_favorites(&t, &paths) { return; }
+    if Settings::load().confirm_trash {
+        let msg = match paths.as_slice() {
+            [p] => i18n::trf("trash_one", &[("name", &p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())]),
+            _ => i18n::trf("trash_many", &[("n", &paths.len().to_string())]),
+        };
+        let u = ui.clone();
+        movable_dialog(&ui.win, &i18n::tr("trash"), &msg, "", Some(&i18n::tr("trash")),
+            Some(Rc::new(move || do_trash(&u, paths.clone()))));
+        return;
+    }
+    do_trash(ui, paths);
+}
+
+fn do_trash(ui: &Rc<Ui>, paths: Vec<PathBuf>) {
     let mut failed = vec![];
     let mut pairs = vec![];
     for p in &paths {
@@ -781,11 +845,17 @@ fn trash_selected(ui: &Rc<Ui>) {
     }
     record_undo(ui, UndoOp { kind: UndoKind::Trash, pairs, created_dir: false });
     if !failed.is_empty() {
-        confirm_delete(ui, failed, &i18n::tr("trash_failed"));
+        confirm_delete_always(ui, failed, &i18n::tr("trash_failed"));
     }
 }
 
 fn confirm_delete(ui: &Rc<Ui>, paths: Vec<PathBuf>, detail: &str) {
+    // "Perguntar antes de esvaziar a Lixeira ou de excluir arquivos" desligado: exclui direto
+    if !Settings::load().confirm_delete { delete_paths(ui, paths); return; }
+    confirm_delete_always(ui, paths, detail);
+}
+
+fn confirm_delete_always(ui: &Rc<Ui>, paths: Vec<PathBuf>, detail: &str) {
     let msg = match paths.as_slice() {
         [p] => i18n::trf("delete_one", &[("name", &p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())]),
         _ => i18n::trf("delete_many", &[("n", &paths.len().to_string())]),
@@ -1256,6 +1326,20 @@ fn dir_changed(ui: &Rc<Ui>, t: &Rc<Tab>) {
         None => { t.zoom.set(default_zoom(&cfg, t.list_view.get(), t.compact.get())); t.zoom_set.set(false); }
     }
     if current(ui).map_or(false, |c| Rc::ptr_eq(&c, t)) { sync_chrome(ui, t); }
+    save_session(ui);
+}
+
+// Guarda as abas/painéis desta janela para "Restaurar as abas da última janela ao iniciar".
+fn save_session(ui: &Ui) {
+    if ui.restoring.get() { return; }
+    let tabs: Vec<Vec<String>> = ui.groups.borrow().iter().map(|g| {
+        g.panes.borrow().iter().filter_map(|t| tab_path(t)).map(|p| p.to_string_lossy().into_owned()).collect()
+    }).filter(|v: &Vec<String>| !v.is_empty()).collect();
+    if tabs.is_empty() { return; }
+    let mut c = Settings::load();
+    c.session_tabs = tabs;
+    c.session_active = ui.nb.current_page().map(|i| i as usize).unwrap_or(0);
+    c.save();
 }
 
 fn close_tab(ui: &Rc<Ui>, g: &Rc<Group>) {
@@ -1267,6 +1351,7 @@ fn close_tab(ui: &Rc<Ui>, g: &Rc<Group>) {
     ui.nb.set_show_tabs(ui.groups.borrow().len() > 1);
     refresh_search_capture(ui);
     if let Some(c) = current(ui) { sync_chrome(ui, &c); }
+    save_session(ui);
 }
 
 fn activate_pane(ui: &Rc<Ui>, g: &Rc<Group>, idx: usize) {
@@ -1351,6 +1436,7 @@ fn new_pane(ui: &Rc<Ui>, path: &str, group: &Rc<Group>) -> Rc<Tab> {
     let open: Rc<dyn Fn(u32)> = {
         let (dir, sel, ui_w) = (dir.clone(), sel.clone(), Rc::downgrade(ui));
         Rc::new(move |pos| {
+            if view::open_suppressed() { return; } // clique duplo no nome era para renomear
             let Some(info) = sel.item(pos).and_downcast::<gio::FileInfo>() else { return };
             let mut file = info.attribute_object("standard::file").and_downcast::<gio::File>();
             // na Rede o item é uma entrada (Bluetooth, SMB…): monta o endereço e navega para lá
@@ -1362,10 +1448,22 @@ fn new_pane(ui: &Rc<Ui>, path: &str, group: &Rc<Group>) -> Rc<Tab> {
             if let Some(real) = file.as_ref().and_then(|f| f.path()).and_then(|p| favorites::real_target(&p).or_else(|| if crate::network::in_dir(&p) { std::fs::read_link(&p).ok() } else { None })) { file = Some(gio::File::for_path(real)); }
             let is_dir = info.file_type() == gio::FileType::Directory || file.as_ref().and_then(|f| f.path()).map_or(false, |p| p.is_dir());
             if !is_dir {
-                if let Some(f) = file { let _ = gio::AppInfo::launch_default_for_uri(&f.uri(), gio::AppLaunchContext::NONE); }
+                if let (Some(u), Some(p)) = (ui_w.upgrade(), file.as_ref().and_then(|f| f.path())) {
+                    open_file_path(&u, p);
+                } else if let Some(f) = file {
+                    let _ = gio::AppInfo::launch_default_for_uri(&f.uri(), gio::AppLaunchContext::NONE);
+                }
                 return;
             }
-            if let Some(f) = file { dir.set_file(Some(&f)); }
+            if let Some(f) = file {
+                // "Abrir cada pasta em sua própria janela"
+                if Settings::load().open_folder_new_window {
+                    if let (Some(u), Some(p)) = (ui_w.upgrade(), f.path()) {
+                        if let Some(app) = u.win.application() { build(&app, Some(&p.to_string_lossy()), vec![]); return; }
+                    }
+                }
+                dir.set_file(Some(&f));
+            }
         })
     };
     let o = open.clone();
@@ -1397,6 +1495,44 @@ fn new_pane(ui: &Rc<Ui>, path: &str, group: &Rc<Group>) -> Rc<Tab> {
     view::install_empty_context_menu(&compact_grid);
     let o_compact = open.clone();
     compact_grid.connect_activate(move |_, pos| o_compact(pos));
+    // clique simples para abrir e clique duplo no branco para ir à pasta principal (preferências)
+    for w in [grid.upcast_ref::<gtk::Widget>(), list.upcast_ref(), compact_grid.upcast_ref()] {
+        let (open, dir, weak) = (open.clone(), dir.clone(), w.downgrade());
+        let press_at = Rc::new(Cell::new((0.0f64, 0.0f64)));
+        let g = gtk::GestureClick::builder().button(1).propagation_phase(gtk::PropagationPhase::Capture).build();
+        { let pa = press_at.clone(); g.connect_pressed(move |_, _, x, y| pa.set((x, y))); }
+        g.connect_released(move |gest, n, x, y| {
+            let Some(w) = weak.upgrade() else { return };
+            let cfg = Settings::load();
+            let (px, py) = press_at.get();
+            if (x - px).abs() > 6.0 || (y - py).abs() > 6.0 { return; } // foi arrasto (rubberband/arquivo), não clique
+            let picked = w.pick(x, y, gtk::PickFlags::DEFAULT);
+            let icon = picked.as_ref().and_then(|p| {
+                let mut cur: Option<gtk::Widget> = Some(p.clone());
+                while let Some(c) = cur {
+                    if let Ok(i) = c.clone().downcast::<crate::icon::FileIcon>() { return Some(i); }
+                    cur = c.parent();
+                }
+                None
+            });
+            if n == 2 && cfg.double_click_blank_home && icon.is_none() {
+                dir.set_file(Some(&gio::File::for_path(glib::home_dir())));
+                return;
+            }
+            if n == 1 && cfg.single_click_open {
+                // com Ctrl/Shift o clique é seleção múltipla, não abertura
+                let mods = gest.current_event_state();
+                if mods.contains(gdk::ModifierType::CONTROL_MASK) || mods.contains(gdk::ModifierType::SHIFT_MASK) { return; }
+                if let Some(i) = icon {
+                    let pos = i.pos();
+                    // espera o clique terminar de selecionar antes de abrir
+                    let open = open.clone();
+                    glib::idle_add_local_once(move || open(pos));
+                }
+            }
+        });
+        w.add_controller(g);
+    }
     let list_overlay = gtk::Overlay::new();
     list_overlay.set_child(Some(&view::scrolled(&list)));
     list_overlay.add_overlay(&list_box);
@@ -1463,7 +1599,7 @@ fn new_pane(ui: &Rc<Ui>, path: &str, group: &Rc<Group>) -> Rc<Tab> {
     page.append(&stack);
 
     let tab = Rc::new(Tab {
-        page, group: Rc::downgrade(group), dir: dir.clone(), sel: sel.clone(), grid, list, stack, sbar, adv,
+        page, group: Rc::downgrade(group), dir: dir.clone(), sel: sel.clone(), grid, compact_grid, list, stack, sbar, adv,
         hist: RefCell::new(Hist { stack: vec![], pos: 0, moving: false }),
         list_view: Cell::new(ui.b_mode.is_active()),
         compact: Cell::new(ui.b_compact.is_active() && !ui.b_mode.is_active()),
@@ -1559,6 +1695,10 @@ fn refresh_grids(ui: &Ui) {
     crate::textstyle::apply(&cfg);
     crate::icon::apply_thumb_config(&cfg);
     view::HUE_RAINBOW.store(cfg.hue_rainbow, std::sync::atomic::Ordering::Relaxed);
+    view::TEXT_BESIDE.store(cfg.text_beside_icons, std::sync::atomic::Ordering::Relaxed);
+    view::TEXT_BESIDE.store(cfg.text_beside_icons, std::sync::atomic::Ordering::Relaxed);
+    view::set_cell_sizes(&cfg);
+    menu::apply_cfg(&cfg);
     // Só o que muda a aparência das células recria a grade. Botões da barra e menu superior não: antes cada
     // clique numa dessas opções refazia todos os itens da pasta (e as miniaturas) e causava lag.
     let mut k = cfg.clone();
@@ -1579,6 +1719,11 @@ fn refresh_grids(ui: &Ui) {
     for g in ui.groups.borrow().iter() {
         for t in g.panes.borrow().iter() {
             t.grid.set_factory(Some(&view::grid_factory(&ui.zoom, &ui.hue, &t.sel, &ui.acts, &t.sctl)));
+            t.compact_grid.set_factory(Some(&view::compact_factory(&ui.zoom, &ui.hue, &t.sel, &ui.acts, &t.sctl)));
+            if let Some(col) = t.list.columns().item(0).and_downcast::<gtk::ColumnViewColumn>() {
+                col.set_fixed_width(if cfg.cell_w_list >= 64 { cfg.cell_w_list } else { 380 });
+                col.set_factory(Some(&view::name_column(&ui.zoom, &ui.hue, &t.sel, &ui.acts).factory().unwrap()));
+            }
         }
     }
     apply_toolbar_visibility();
@@ -1923,10 +2068,114 @@ fn toggle_btn(names: &'static [&'static str], tip: &str) -> gtk::ToggleButton {
 }
 
 
+// ---- Gerenciamento de mídias (montar/abrir/detectar conteúdo/fechar ao desmontar) ----
+
+fn mount_is_removable(m: &gio::Mount) -> bool {
+    m.volume().and_then(|v| v.drive()).map_or(false, |d| d.is_removable() || d.can_eject())
+}
+
+fn automount_volume(ui: &Rc<Ui>, v: &gio::Volume) {
+    if !Settings::load().media_automount || v.get_mount().is_some() || !v.can_mount() { return; }
+    if !v.drive().map_or(false, |d| d.is_removable() || d.can_eject()) { return; }
+    let op = gtk::MountOperation::new(Some(&ui.win));
+    v.clone().mount(gio::MountMountFlags::NONE, Some(&op), None::<&gio::Cancellable>, |_| {});
+}
+
+// Mídia removível montada: detecta o conteúdo e sugere aplicativo, ou abre a pasta em nova aba.
+fn media_mounted(ui: &Rc<Ui>, m: &gio::Mount) {
+    let cfg = Settings::load();
+    if !mount_is_removable(m) { return; }
+    let Some(root) = m.root().path() else { return };
+    let open_folder = {
+        let (u, r) = (ui.clone(), root.clone());
+        Rc::new(move || new_tab(&u, &r.to_string_lossy()))
+    };
+    if !cfg.media_detect_content {
+        if cfg.media_auto_open { open_folder(); }
+        return;
+    }
+    let (u, name, root2) = (ui.clone(), m.name().to_string(), root.clone());
+    m.clone().guess_content_type(false, None::<&gio::Cancellable>, move |res| {
+        let types = res.unwrap_or_default();
+        let found = types.iter().find_map(|t| {
+            let app = gio::AppInfo::recommended_for_type(t).into_iter().next()?;
+            Some((t.to_string(), app))
+        });
+        let cfg = Settings::load();
+        match found {
+            Some((ct, app)) => {
+                let launch = {
+                    let (app, root) = (app.clone(), root2.clone());
+                    Rc::new(move || { let _ = app.launch(&[gio::File::for_path(&root)], gio::AppLaunchContext::NONE); })
+                };
+                if cfg.media_autorun_ask {
+                    let content = gio::content_type_get_description(&ct).to_string();
+                    let win = gtk::Window::builder().transient_for(&u.win).modal(true)
+                        .title(i18n::tr("media_content_title")).default_width(440).resizable(false).build();
+                    let root_box = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12)
+                        .margin_start(16).margin_end(16).margin_top(16).margin_bottom(16).build();
+                    let h = gtk::Label::builder()
+                        .label(i18n::trf("media_content_q", &[("name", &name), ("content", &content), ("app", &app.name())]))
+                        .xalign(0.0).wrap(true).build();
+                    h.add_css_class("heading");
+                    root_box.append(&h);
+                    let btns = gtk::Box::builder().spacing(8).halign(gtk::Align::End).build();
+                    let cancel = gtk::Button::with_label(&i18n::tr("cancel"));
+                    let folder = gtk::Button::with_label(&i18n::tr("media_open_folder"));
+                    let ok = gtk::Button::with_label(&i18n::tr("open"));
+                    ok.add_css_class("suggested-action");
+                    { let w = win.clone(); cancel.connect_clicked(move |_| w.close()); }
+                    { let (w, u, r) = (win.clone(), u.clone(), root2.clone());
+                      folder.connect_clicked(move |_| { w.close(); new_tab(&u, &r.to_string_lossy()); }); }
+                    { let w = win.clone(); ok.connect_clicked(move |_| { w.close(); launch(); }); }
+                    btns.append(&cancel);
+                    btns.append(&folder);
+                    btns.append(&ok);
+                    root_box.append(&btns);
+                    win.set_child(Some(&root_box));
+                    win.present();
+                } else {
+                    launch();
+                }
+            }
+            None => if cfg.media_auto_open { new_tab(&u, &root2.to_string_lossy()); },
+        }
+    });
+}
+
+// Dispositivo desmontado/ejetado: fecha abas/painéis que estavam dentro dele.
+fn close_under(ui: &Rc<Ui>, root: &Path) {
+    if !Settings::load().media_close_on_unmount { return; }
+    let groups: Vec<Rc<Group>> = ui.groups.borrow().clone();
+    for g in groups {
+        let panes: Vec<Rc<Tab>> = g.panes.borrow().clone();
+        let inside: Vec<bool> = panes.iter().map(|t| tab_path(t).map_or(false, |p| p.starts_with(root))).collect();
+        if inside.iter().all(|i| *i) {
+            if ui.groups.borrow().len() <= 1 {
+                // última aba da janela: volta à pasta principal em vez de fechar o programa
+                if let Some(t) = panes.first() { t.dir.set_file(Some(&gio::File::for_path(glib::home_dir()))); }
+            } else {
+                close_tab(ui, &g);
+            }
+        } else if inside.iter().any(|i| *i) {
+            // painel duplo com um lado no dispositivo: desfaz a divisão mantendo o outro lado
+            if let Some(cur) = current_group(ui) {
+                if Rc::ptr_eq(&cur, &g) {
+                    let keep = inside.iter().position(|i| !*i).unwrap_or(0);
+                    g.active.set(keep);
+                    toggle_split(ui);
+                }
+            }
+        }
+    }
+}
+
 pub fn build(app: &gtk::Application, arg: Option<&str>, select: Vec<PathBuf>) {
     let cfg = Settings::load();
     crate::icon::apply_thumb_config(&cfg);
     view::HUE_RAINBOW.store(cfg.hue_rainbow, std::sync::atomic::Ordering::Relaxed);
+    view::TEXT_BESIDE.store(cfg.text_beside_icons, std::sync::atomic::Ordering::Relaxed);
+    view::set_cell_sizes(&cfg);
     {
         let mut k = cfg.clone();
         k.toolbar_hidden.clear();
@@ -1983,7 +2232,7 @@ pub fn build(app: &gtk::Application, arg: Option<&str>, select: Vec<PathBuf>) {
         win: win.clone(), nb: nb.clone(), groups: RefCell::new(vec![]), zoom: zoom.clone(), hue: hue.clone(),
         acts: Rc::new(RefCell::new(actions::load(cfg.nemo_compat))), bc: gtk::Box::new(gtk::Orientation::Horizontal, 0), status: status.clone(),
         b_mode: b_mode.clone(), b_compact: b_compact.clone(), b_search: b_search.clone(), b_split: b_split.clone(), folders: RefCell::new(FolderViews::load()),
-        remember: Cell::new(cfg.remember_folder_views), applying: Cell::new(false), status_pending: Cell::new(false), show_hidden: Rc::new(Cell::new(cfg.show_hidden)), clip: RefCell::new(None), undo_stack: RefCell::new(vec![]), redo_stack: RefCell::new(vec![]),
+        remember: Cell::new(cfg.remember_folder_views), applying: Cell::new(false), status_pending: Cell::new(false), show_hidden: Rc::new(Cell::new(cfg.show_hidden)), clip: RefCell::new(None), undo_stack: RefCell::new(vec![]), redo_stack: RefCell::new(vec![]), restoring: Cell::new(false),
     });
 
     // ações unificadas diretamente em `win`
@@ -2498,10 +2747,26 @@ pub fn build(app: &gtk::Application, arg: Option<&str>, select: Vec<PathBuf>) {
     }
 
     let mon = gio::VolumeMonitor::get();
-    let (s1, p1, c1) = (side.clone(), paths.clone(), sb_cbs.clone());
-    mon.connect_mount_added(move |_, _| sidebar::populate_with_callbacks(&s1, &p1, Some(c1.clone())));
-    let (s2, p2, c2) = (side.clone(), paths.clone(), sb_cbs);
-    mon.connect_mount_removed(move |_, _| sidebar::populate_with_callbacks(&s2, &p2, Some(c2.clone())));
+    {
+        let (s1, p1, c1, u) = (side.clone(), paths.clone(), sb_cbs.clone(), ui.clone());
+        mon.connect_mount_added(move |_, m| {
+            sidebar::populate_with_callbacks(&s1, &p1, Some(c1.clone()));
+            media_mounted(&u, m);
+        });
+    }
+    {
+        let (s2, p2, c2, u) = (side.clone(), paths.clone(), sb_cbs, ui.clone());
+        mon.connect_mount_removed(move |_, m| {
+            sidebar::populate_with_callbacks(&s2, &p2, Some(c2.clone()));
+            if let Some(root) = m.root().path() { close_under(&u, &root); }
+        });
+    }
+    {
+        let u = ui.clone();
+        mon.connect_volume_added(move |_, v| automount_volume(&u, v));
+    }
+    // mídia já inserida na inicialização também monta sozinha (se a preferência estiver ligada)
+    for v in mon.volumes() { automount_volume(&ui, &v); }
     std::mem::forget(mon);
     {
         let u = ui.clone();
@@ -2757,6 +3022,20 @@ pub fn build(app: &gtk::Application, arg: Option<&str>, select: Vec<PathBuf>) {
         win.add_action(&a);
     }
     { let u = ui.clone(); act("trash", Rc::new(move || trash_selected(&u))); }
+    {
+        // tecla Delete: vai à lixeira, ou exclui de vez se "Ignorar a Lixeira…" estiver ligado
+        let u = ui.clone();
+        act("delete-key", Rc::new(move || {
+            if Settings::load().delete_key_bypasses_trash {
+                if let Some(t) = current(&u) {
+                    let p = selected_paths(&t);
+                    if !p.is_empty() && !remove_from_favorites(&t, &p) { confirm_delete(&u, p, &i18n::tr("cannot_undo")); }
+                }
+            } else {
+                trash_selected(&u);
+            }
+        }));
+    }
     { let u = ui.clone(); act("undo", Rc::new(move || do_undo_redo(&u, true))); }
     { let u = ui.clone(); act("redo", Rc::new(move || do_undo_redo(&u, false))); }
     {
@@ -3075,7 +3354,31 @@ pub fn build(app: &gtk::Application, arg: Option<&str>, select: Vec<PathBuf>) {
     });
     win.set_child(Some(&root));
     refresh_grids(&ui);
-    new_tab(&ui, path);
+    let session: Vec<Vec<String>> = if arg.is_none() && cfg.restore_tabs {
+        cfg.session_tabs.iter()
+            .map(|g| g.iter().filter(|p| Path::new(p).is_dir()).cloned().collect::<Vec<_>>())
+            .filter(|g| !g.is_empty()).collect()
+    } else { vec![] };
+    if !session.is_empty() {
+        ui.restoring.set(true);
+        for group in &session {
+            new_tab(&ui, &group[0]);
+            if group.len() > 1 {
+                toggle_split(&ui);
+                navigate(&ui, &gio::File::for_path(&group[1]));
+                if let Some(g) = current_group(&ui) { activate_pane(&ui, &g, 0); }
+            }
+        }
+        let active = cfg.session_active.min(session.len() - 1);
+        ui.nb.set_current_page(Some(active as u32));
+        refresh_search_capture(&ui);
+        if let Some(c) = current(&ui) { sync_chrome(&ui, &c); }
+        ui.restoring.set(false);
+        save_session(&ui);
+    } else {
+        new_tab(&ui, path);
+        if cfg.always_dual_pane { toggle_split(&ui); if let Some(g) = current_group(&ui) { activate_pane(&ui, &g, 0); } }
+    }
     if !select.is_empty() { if let Some(t) = current(&ui) { select_after(&t, select); } }
     win.present();
 }

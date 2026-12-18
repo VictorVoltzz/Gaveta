@@ -103,6 +103,55 @@ pub struct Settings {
     #[serde(default = "default_toolbar_hidden")]
     pub toolbar_hidden: Vec<String>,
 
+    // Preferências gerais estilo Nemo (1.1.0)
+    #[serde(default)]
+    pub double_click_blank_home: bool, // clique duplo no branco vai à pasta principal
+    #[serde(default)]
+    pub open_folder_new_window: bool, // abrir cada pasta em sua própria janela
+    #[serde(default)]
+    pub rename_on_double_click_name: bool, // clique duplo no nome renomeia
+    #[serde(default)]
+    pub disable_file_queue: bool, // operações de arquivo em paralelo, sem fila
+    #[serde(default)]
+    pub always_dual_pane: bool, // iniciar sempre em painel duplo
+    #[serde(default)]
+    pub restore_tabs: bool, // restaurar as abas da última janela ao iniciar
+    #[serde(default = "default_true")]
+    pub expand_rows_on_drag: bool, // expandir linhas da árvore ao arrastar sobre elas
+    #[serde(default = "default_exec_text_action")]
+    pub exec_text_action: String, // "run" | "view" | "ask"
+    #[serde(default)]
+    pub confirm_trash: bool, // perguntar antes de mover para a lixeira
+    #[serde(default = "default_true")]
+    pub show_delete_command: bool, // comando excluir que não usa a lixeira nos menus
+    #[serde(default)]
+    pub delete_key_bypasses_trash: bool, // Delete exclui de vez em vez de ir à lixeira
+    #[serde(default = "default_true")]
+    pub media_automount: bool,
+    #[serde(default = "default_true")]
+    pub media_auto_open: bool,
+    #[serde(default = "default_true")]
+    pub media_autorun_ask: bool,
+    #[serde(default)]
+    pub media_close_on_unmount: bool,
+    #[serde(default = "default_true")]
+    pub media_detect_content: bool,
+    #[serde(default)]
+    pub text_beside_icons: bool, // Exibir: nome ao lado do ícone na grade
+    #[serde(default)]
+    pub session_tabs: Vec<Vec<String>>, // abas (grupos) e painéis da última janela, p/ restaurar
+    #[serde(default)]
+    pub session_active: usize,
+    // Tamanho das células por modo de visualização (0 = automático, seguindo zoom/tema)
+    #[serde(default)] pub cell_w_icons: i32,
+    #[serde(default)] pub cell_h_icons: i32,
+    #[serde(default)] pub cell_w_compact: i32,
+    #[serde(default)] pub cell_h_compact: i32,
+    #[serde(default)] pub cell_w_list: i32, // largura da coluna Nome
+    #[serde(default)] pub cell_h_list: i32, // altura da linha
+    #[serde(default)] pub cell_w_beside: i32,
+    #[serde(default)] pub cell_h_beside: i32,
+
 }
 
 impl Default for Settings {
@@ -125,6 +174,14 @@ impl Default for Settings {
             ctx_terminal: default_ctx_terminal(),
             ctx_properties: default_ctx_properties(),
             toolbar_hidden: default_toolbar_hidden(),
+            double_click_blank_home: false, open_folder_new_window: false, rename_on_double_click_name: false,
+            disable_file_queue: false, always_dual_pane: false, restore_tabs: false, expand_rows_on_drag: true,
+            exec_text_action: default_exec_text_action(), confirm_trash: false, show_delete_command: true,
+            delete_key_bypasses_trash: false, media_automount: true, media_auto_open: true, media_autorun_ask: true,
+            media_close_on_unmount: false, media_detect_content: true, text_beside_icons: false,
+            session_tabs: vec![], session_active: 0,
+            cell_w_icons: 0, cell_h_icons: 0, cell_w_compact: 0, cell_h_compact: 0,
+            cell_w_list: 0, cell_h_list: 0, cell_w_beside: 0, cell_h_beside: 0,
             start_in_last_folder: false, last_folder: String::new(), start_in_selected_folder: false, start_folder: String::new(), bottom_height: 0, symbolic_sidebar: false, symbolic_buttons: false, disabled_menu: vec![], gaveta_disabled_nemo: vec![], context_icons: "color".into(), nemo_compat: true, bulk_command: "bulky %F".into(), remember_folder_views: true, gtk_theme: String::new(), language: String::new(), archive_tool: default_archive_tool(), archive_format: default_archive_format(), archive_level: default_archive_level(), archive_custom_add: String::new(), archive_custom_extract: String::new(), archive_custom_extract_to: String::new(), mosaic_per_theme: false, toolbar_left: vec![], toolbar_right: vec![], hue_rainbow: true, corner_mode: "css".into(), corner_areas: Default::default(), corner_blends: Default::default(), category_remove_action: "ask".into(), text_font: String::new(), text_style: String::new(), text_size: 0.0, text_lines: 3, size_side: 0.0, size_menu: 0.0, size_icons: 0.0, panel_disabled: vec![], panel_shortcuts: vec![], plugins_enabled: vec![], mosaic: Mosaic::default(),
         }
     }
@@ -236,6 +293,8 @@ impl FolderViews {
     }
 }
 
+fn default_true() -> bool { true }
+fn default_exec_text_action() -> String { "ask".into() }
 fn default_folders_first() -> bool { true }
 fn default_confirm_delete() -> bool { true }
 fn default_single_click_open() -> bool { false }

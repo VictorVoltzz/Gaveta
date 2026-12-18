@@ -69,6 +69,22 @@ fn option(container: &gtk::Box, cfg: &Cfg, label: &str, get: fn(&Settings) -> bo
     container.append(&chk);
 }
 
+// Grupo de rádios que grava uma escolha (texto) na configuração.
+fn radio_group(container: &gtk::Box, cfg: &Cfg, opts: &[(&str, &str)], get: fn(&Settings) -> String, set: fn(&mut Settings, String)) {
+    let cur = get(&cfg.borrow());
+    let mut first: Option<gtk::CheckButton> = None;
+    for (label, value) in opts {
+        let chk = gtk::CheckButton::with_label(label);
+        if let Some(f) = &first { chk.set_group(Some(f)); } else { first = Some(chk.clone()); }
+        chk.set_active(cur == *value);
+        let (c, v) = (cfg.clone(), value.to_string());
+        chk.connect_toggled(move |b| {
+            if b.is_active() { let mut d = c.borrow_mut(); set(&mut d, v.clone()); d.save(); }
+        });
+        container.append(&chk);
+    }
+}
+
 pub fn open(
     parent: &impl IsA<gtk::Window>,
     on_refresh: Rc<dyn Fn()>,
@@ -98,6 +114,20 @@ pub fn open(
 
     // Geral
     let (p, b) = make_page(&i18n::tr("cat_general"));
+    section(&b, &i18n::tr("heading_navigation"));
+    {
+        // um clique ou dois para abrir (rádios, como no Nemo; grava no mesmo single_click_open)
+        let single = gtk::CheckButton::with_label(&i18n::tr("pref_click_single"));
+        let double = gtk::CheckButton::with_label(&i18n::tr("pref_click_double"));
+        double.set_group(Some(&single));
+        if cfg.borrow().single_click_open { single.set_active(true); } else { double.set_active(true); }
+        let c = cfg.clone();
+        single.connect_toggled(move |b| { let mut d = c.borrow_mut(); d.single_click_open = b.is_active(); d.save(); });
+        b.append(&single);
+        b.append(&double);
+    }
+    option(&b, &cfg, &i18n::tr("pref_double_click_blank_home"), |s| s.double_click_blank_home, |s, v| s.double_click_blank_home = v, None);
+    option(&b, &cfg, &i18n::tr("pref_open_folder_new_window"), |s| s.open_folder_new_window, |s, v| s.open_folder_new_window = v, None);
     option(&b, &cfg, &i18n::tr("open_last_folder"), |s| s.start_in_last_folder, |s, v| s.start_in_last_folder = v, None);
     {
         // Abrir na pasta selecionada: ao marcar, aparece o caminho (digitável) com botão para navegar até a pasta
@@ -138,10 +168,32 @@ pub fn open(
         b.append(&chk);
         b.append(&row);
     }
+    section(&b, &i18n::tr("heading_behavior"));
+    option(&b, &cfg, &i18n::tr("pref_rename_double_click_name"), |s| s.rename_on_double_click_name, |s, v| s.rename_on_double_click_name = v, None);
+    option(&b, &cfg, &i18n::tr("pref_ignore_folder_views"), |s| !s.remember_folder_views, |s, v| s.remember_folder_views = !v, Some(on_refresh.clone()));
+    option(&b, &cfg, &i18n::tr("pref_disable_file_queue"), |s| s.disable_file_queue, |s, v| s.disable_file_queue = v, None);
+    option(&b, &cfg, &i18n::tr("pref_always_dual_pane"), |s| s.always_dual_pane, |s, v| s.always_dual_pane = v, None);
+    option(&b, &cfg, &i18n::tr("pref_restore_tabs"), |s| s.restore_tabs, |s, v| s.restore_tabs = v, None);
+    option(&b, &cfg, &i18n::tr("pref_expand_rows_drag"), |s| s.expand_rows_on_drag, |s, v| s.expand_rows_on_drag = v, None);
     option(&b, &cfg, &i18n::tr("hidden_last"), |s| s.hidden_last, |s, v| s.hidden_last = v, Some(on_refresh.clone()));
     option(&b, &cfg, &i18n::tr("pref_folders_first"), |s| s.folders_first, |s, v| s.folders_first = v, None);
-    option(&b, &cfg, &i18n::tr("pref_single_click"), |s| s.single_click_open, |s, v| s.single_click_open = v, None);
-    option(&b, &cfg, &i18n::tr("pref_confirm_delete"), |s| s.confirm_delete, |s, v| s.confirm_delete = v, None);
+    section(&b, &i18n::tr("heading_exec_text"));
+    radio_group(&b, &cfg, &[
+        (&i18n::tr("pref_exec_run"), "run"),
+        (&i18n::tr("pref_exec_view"), "view"),
+        (&i18n::tr("pref_exec_ask"), "ask"),
+    ], |s| s.exec_text_action.clone(), |s, v| s.exec_text_action = v);
+    section(&b, &i18n::tr("heading_trash"));
+    option(&b, &cfg, &i18n::tr("pref_confirm_trash"), |s| s.confirm_trash, |s, v| s.confirm_trash = v, None);
+    option(&b, &cfg, &i18n::tr("pref_confirm_delete_empty"), |s| s.confirm_delete, |s, v| s.confirm_delete = v, None);
+    option(&b, &cfg, &i18n::tr("pref_show_delete_command"), |s| s.show_delete_command, |s, v| s.show_delete_command = v, Some(on_menu.clone()));
+    option(&b, &cfg, &i18n::tr("pref_delete_key_bypass"), |s| s.delete_key_bypasses_trash, |s, v| s.delete_key_bypasses_trash = v, None);
+    section(&b, &i18n::tr("heading_media"));
+    option(&b, &cfg, &i18n::tr("pref_media_automount"), |s| s.media_automount, |s, v| s.media_automount = v, None);
+    option(&b, &cfg, &i18n::tr("pref_media_auto_open"), |s| s.media_auto_open, |s, v| s.media_auto_open = v, None);
+    option(&b, &cfg, &i18n::tr("pref_media_autorun_ask"), |s| s.media_autorun_ask, |s, v| s.media_autorun_ask = v, None);
+    option(&b, &cfg, &i18n::tr("pref_media_close_unmount"), |s| s.media_close_on_unmount, |s, v| s.media_close_on_unmount = v, None);
+    option(&b, &cfg, &i18n::tr("pref_media_detect"), |s| s.media_detect_content, |s, v| s.media_detect_content = v, None);
     add_cat("general", &["preferences-system-symbolic"], &i18n::tr("cat_general"), p.upcast_ref());
 
     // Aparência
@@ -194,6 +246,7 @@ pub fn open(
     // Exibir: tamanho padrão de cada tipo de visualização, memória por pasta e colunas da lista
     let (p, b) = make_page(&i18n::tr("cat_view"));
     option(&b, &cfg, &i18n::tr("remember_views"), |s| s.remember_folder_views, |s, v| s.remember_folder_views = v, Some(on_refresh.clone()));
+    option(&b, &cfg, &i18n::tr("pref_text_beside_icons"), |s| s.text_beside_icons, |s, v| s.text_beside_icons = v, Some(on_refresh.clone()));
     let hint = gtk::Label::builder().label(i18n::tr("view_zoom_hint")).xalign(0.0).wrap(true).build();
     hint.add_css_class("dim-label");
     b.append(&hint);
@@ -222,6 +275,57 @@ pub fn open(
         row.append(&scale);
         row.append(&px);
         b.append(&row);
+    }
+    section(&b, &i18n::tr("heading_cell_size"));
+    {
+        let hint = gtk::Label::builder().label(i18n::tr("cell_size_hint")).xalign(0.0).wrap(true).build();
+        hint.add_css_class("dim-label");
+        b.append(&hint);
+    }
+    // largura e altura da célula de cada modo; 0 = automático (zoom/tema), valor definido vence o tema
+    for (title_key, kind) in [("zoom_icons_label", 0u8), ("zoom_compact_label", 1), ("zoom_list_label", 2), ("cell_beside_label", 3)] {
+        let sub = gtk::Label::builder().label(i18n::tr(title_key)).xalign(0.0).margin_top(6).build();
+        sub.add_css_class("heading");
+        b.append(&sub);
+        for (label_key, is_height) in [("cell_width", false), ("cell_height", true)] {
+            let row = gtk::Box::builder().spacing(10).margin_start(16).build();
+            let name = gtk::Label::builder().label(i18n::tr(label_key)).xalign(0.0).width_chars(12).build();
+            let cur = { let c = cfg.borrow(); match (kind, is_height) {
+                (0, false) => c.cell_w_icons, (0, true) => c.cell_h_icons,
+                (1, false) => c.cell_w_compact, (1, true) => c.cell_h_compact,
+                (2, false) => c.cell_w_list, (2, true) => c.cell_h_list,
+                (_, false) => c.cell_w_beside, (_, true) => c.cell_h_beside,
+            } };
+            let max = if is_height { 360.0 } else { 480.0 };
+            let adj = gtk::Adjustment::new(cur as f64, 0.0, max, 4.0, 20.0, 0.0);
+            let scale = gtk::Scale::new(gtk::Orientation::Horizontal, Some(&adj));
+            scale.set_hexpand(true);
+            scale.set_draw_value(false);
+            scale.add_css_class("gv-zoom");
+            let min = if is_height { 40 } else { 64 };
+            let val = gtk::Label::builder().width_chars(12).xalign(1.0).build();
+            let show = { let val = val.clone(); move |v: i32| {
+                val.set_text(&if v >= min { format!("{v} px") } else { i18n::tr("cell_auto") });
+            } };
+            show(cur);
+            let (c, r) = (cfg.clone(), on_refresh.clone());
+            adj.connect_value_changed(move |a| {
+                let mut v = a.value() as i32;
+                if v > 0 && v < min { v = 0; a.set_value(0.0); }
+                show(v);
+                { let mut d = c.borrow_mut(); match (kind, is_height) {
+                    (0, false) => d.cell_w_icons = v, (0, true) => d.cell_h_icons = v,
+                    (1, false) => d.cell_w_compact = v, (1, true) => d.cell_h_compact = v,
+                    (2, false) => d.cell_w_list = v, (2, true) => d.cell_h_list = v,
+                    (_, false) => d.cell_w_beside = v, (_, true) => d.cell_h_beside = v,
+                } d.save(); }
+                r();
+            });
+            row.append(&name);
+            row.append(&scale);
+            row.append(&val);
+            b.append(&row);
+        }
     }
     section(&b, &i18n::tr("heading_list_columns"));
     option(&b, &cfg, &i18n::tr("pref_col_size"), |s| s.show_col_size, |s, v| s.show_col_size = v, Some(on_refresh.clone()));

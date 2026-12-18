@@ -362,7 +362,7 @@ pub(super) fn register(ui: &Rc<Ui>, win: &gtk::ApplicationWindow, h: Handles) {
         let u = ui.clone();
         add("empty-trash", Rc::new(move || {
             let trash = glib::user_data_dir().join("Trash");
-            movable_dialog(&u.win, &i18n::tr("mn_empty_trash"), &i18n::tr("mn_empty_trash_q"), &i18n::tr("cannot_undo"), Some(&i18n::tr("mn_empty_trash_ok")), Some(Rc::new(move || {
+            let empty = Rc::new(move || {
                 let t = trash.clone();
                 std::thread::spawn(move || {
                     for sub in ["files", "info", "expunged"] {
@@ -373,7 +373,12 @@ pub(super) fn register(ui: &Rc<Ui>, win: &gtk::ApplicationWindow, h: Handles) {
                         }
                     }
                 });
-            })));
+            });
+            if Settings::load().confirm_delete {
+                movable_dialog(&u.win, &i18n::tr("mn_empty_trash"), &i18n::tr("mn_empty_trash_q"), &i18n::tr("cannot_undo"), Some(&i18n::tr("mn_empty_trash_ok")), Some(empty));
+            } else {
+                empty();
+            }
         }));
     }
 
