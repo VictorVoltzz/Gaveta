@@ -8,14 +8,14 @@ version.
 Gaveta is built to stay fast in large folders and to respect the theme you
 already use, instead of imposing its own look.
 
-![Gaveta with a neon GTK theme](docs/theme-1.png)
+![Gaveta with a neon GTK theme](docs/screenshots/theme-1.png)
 
 The same window under seven different GTK themes — Gaveta follows yours:
 
 | | | |
 |---|---|---|
-| ![Theme 2](docs/theme-2.png) | ![Theme 3](docs/theme-3.png) | ![Theme 4](docs/theme-4.png) |
-| ![Theme 5](docs/theme-5.png) | ![Theme 6](docs/theme-6.png) | ![Theme 7](docs/theme-7.png) |
+| ![Theme 2](docs/screenshots/theme-2.png) | ![Theme 3](docs/screenshots/theme-3.png) | ![Theme 4](docs/screenshots/theme-4.png) |
+| ![Theme 5](docs/screenshots/theme-5.png) | ![Theme 6](docs/screenshots/theme-6.png) | ![Theme 7](docs/screenshots/theme-7.png) |
 
 ## Features
 
