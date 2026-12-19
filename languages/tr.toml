@@ -690,3 +690,8 @@
 "cell_auto" = "Otomatik"
 "cell_beside_label" = "Yanında metin"
 "cell_size_hint" = "Otomatik, yakınlaştırmayı ve temayı izler. Burada tanımlanan bir boyut temadan önceliklidir."
+"pref_own_titlebar" = "Wayland'da kendi başlık çubuğu"
+"pref_own_titlebar_hint" = "Bestecinin pencere dekorasyonunu çizmediği yerlerde (Wayland üzerinde Cinnamon), Gaveta kendi çubuğunu, düğmeleri Cinnamon'da yapılandırılan konumda olacak şekilde çizer."
+"win_minimize" = "Simge durumuna küçült"
+"win_maximize" = "Ekranı kapla"
+"win_close" = "Kapat"

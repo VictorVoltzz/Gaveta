@@ -748,3 +748,9 @@
 "cell_auto" = "Automático"
 "cell_beside_label" = "Texto ao lado"
 "cell_size_hint" = "Automático segue o zoom e o tema. Um tamanho definido aqui tem prioridade sobre o tema."
+
+"pref_own_titlebar" = "Barra de título própria no Wayland"
+"pref_own_titlebar_hint" = "Onde o compositor não desenha a decoração da janela (Cinnamon no Wayland), o Gaveta desenha a própria barra, com os botões na posição configurada no Cinnamon."
+"win_minimize" = "Minimizar"
+"win_maximize" = "Maximizar"
+"win_close" = "Fechar"

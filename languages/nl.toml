@@ -689,3 +689,8 @@
 "cell_auto" = "Automatisch"
 "cell_beside_label" = "Tekst ernaast"
 "cell_size_hint" = "Automatisch volgt de zoom en het thema. Een hier ingestelde grootte heeft voorrang op het thema."
+"pref_own_titlebar" = "Eigen titelbalk op Wayland"
+"pref_own_titlebar_hint" = "Waar de compositor de vensterdecoratie niet tekent (Cinnamon op Wayland), tekent Gaveta zijn eigen balk, met de knoppen op de in Cinnamon ingestelde positie."
+"win_minimize" = "Minimaliseren"
+"win_maximize" = "Maximaliseren"
+"win_close" = "Sluiten"

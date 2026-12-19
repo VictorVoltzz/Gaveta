@@ -702,3 +702,8 @@
 "cell_auto" = "Автоматично"
 "cell_beside_label" = "Текст поруч"
 "cell_size_hint" = "Автоматично слідує за масштабом і темою. Розмір, заданий тут, має пріоритет над темою."
+"pref_own_titlebar" = "Власний заголовок вікна у Wayland"
+"pref_own_titlebar_hint" = "Там, де композитор не малює оформлення вікна (Cinnamon у Wayland), Gaveta малює власну смугу, з кнопками в положенні, налаштованому в Cinnamon."
+"win_minimize" = "Згорнути"
+"win_maximize" = "Розгорнути"
+"win_close" = "Закрити"

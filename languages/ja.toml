@@ -690,3 +690,8 @@
 "cell_auto" = "自動"
 "cell_beside_label" = "横にテキスト"
 "cell_size_hint" = "自動ではズームとテーマに従います。ここで設定したサイズがテーマより優先されます。"
+"pref_own_titlebar" = "Wayland で独自のタイトルバー"
+"pref_own_titlebar_hint" = "コンポジターがウィンドウ装飾を描画しない場所（Wayland 上の Cinnamon）では、Gaveta が独自のバーを描画し、ボタンは Cinnamon で設定された位置に配置されます。"
+"win_minimize" = "最小化"
+"win_maximize" = "最大化"
+"win_close" = "閉じる"

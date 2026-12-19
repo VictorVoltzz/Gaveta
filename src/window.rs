@@ -14,7 +14,11 @@ scale.gv-zoom slider { min-width: 18px; min-height: 18px; margin: 0; border-radi
 .gv-area scrollbar.vertical { margin: 8px 2px 8px 0; }
 .gv-area scrollbar.horizontal { margin: 0 8px 2px 8px; }
 .gv-crumb-current { font-weight: bold; }\nrow.gv-drop-before { box-shadow: inset 0 2px 0 0 alpha(currentColor, 0.7); }\nrow.gv-drop-after { box-shadow: inset 0 -2px 0 0 alpha(currentColor, 0.7); }\n.gv-drop-left { box-shadow: inset 2px 0 0 0 alpha(currentColor, 0.8); }\n.gv-drop-right { box-shadow: inset -2px 0 0 0 alpha(currentColor, 0.8); }\ngridview.gv-grid > child { margin: 4px; }\n.gv-drag-badge { background-color: #3584e4; color: white; border-radius: 999px; padding: 1px 8px; font-weight: bold; margin: 2px; }\n.gv-drop-hover { background-color: alpha(currentColor, 0.16); border-radius: 8px; }\n.gv-rubberbox { color: #3584e4; color: @theme_selected_bg_color; }\n.gv-cat-header { background-color: alpha(currentColor, 0.10); border-radius: 6px; margin: 4px 0 2px 0; }\n.gv-menutitle { padding: 2px 10px; min-height: 0; }\n.gv-menuitem { padding: 5px 8px; margin: 0; min-height: 0; border-radius: 6px; }\n.gv-menuitem:disabled { opacity: 0.45; }\n.gv-menuitem:hover, .gv-menuitem:focus-visible { background-color: alpha(currentColor, 0.10); }
-.gv-paned > separator { background: none; border: none; box-shadow: none; min-width: 6px; min-height: 6px; }";
+.gv-paned > separator { background: none; border: none; box-shadow: none; min-width: 6px; min-height: 6px; }
+.gv-crumb-forward { opacity: 0.6; }
+window.gv-window *:focus, window.gv-window *:focus-within { outline-style: none; }
+window.gv-window label { text-shadow: none; }
+.gv-titlebar .title { font-weight: bold; }";
 
 #[path = "window_actions.rs"]
 mod wa;
@@ -41,6 +45,7 @@ struct Tab {
     last_dir: RefCell<Option<PathBuf>>, // última pasta vista (a pesquisa rápida fecha quando ela muda)
     fresh: Cell<bool>,
     sctl: Rc<sorting::SortCtl>, // ordenação e agrupamento desta aba
+    crumb_trail: RefCell<Option<PathBuf>>, // caminho mais fundo já visitado: voltar pelo breadcrumb não apaga o que estava à frente
 }
 
 struct Group {
@@ -73,6 +78,8 @@ struct Ui {
     undo_stack: RefCell<Vec<UndoOp>>,
     redo_stack: RefCell<Vec<UndoOp>>,
     restoring: Cell<bool>, // restaurando a sessão: não regravar as abas pela metade
+    title_label: Option<gtk::Label>, // título na barra própria (Cinnamon Wayland)
+    prev_group: RefCell<Option<Weak<Group>>>, // aba anterior: fechar pelo X seleciona a aba antes, e é para cá que se volta
 }
 
 fn current_group(ui: &Ui) -> Option<Rc<Group>> {
@@ -1277,9 +1284,20 @@ fn sync_chrome(ui: &Rc<Ui>, t: &Tab) {
     if let Some(p) = tab_path(t) {
         crate::plugins::set_current_folder(Some(p.clone()));
         ui.win.set_title(Some(&if favorites::is_dir(&p) { i18n::tr("favorites") } else if crate::network::is_dir(&p) { i18n::tr("network") } else { p.to_string_lossy().into_owned() }));
+        if let Some(l) = &ui.title_label { l.set_text(&ui.win.title().unwrap_or_default()); }
+        // trilha do breadcrumb: mantém o caminho à frente ao voltar para um ancestral;
+        // só reinicia quando a navegação sai da trilha (outra ramificação)
+        let trail = {
+            let mut tr = t.crumb_trail.borrow_mut();
+            match &*tr {
+                Some(deep) if p.starts_with(deep) => { *tr = Some(p.clone()); p.clone() }
+                Some(deep) if deep.starts_with(&p) => deep.clone(),
+                _ => { *tr = Some(p.clone()); p.clone() }
+            }
+        };
         let u = ui.clone();
         let go: Rc<dyn Fn(PathBuf)> = Rc::new(move |p| navigate(&u, &gio::File::for_path(p)));
-        crumbs(ui, &ui.bc, &p, &go);
+        crumbs(ui, &ui.bc, &p, &trail, &go);
         if let Some(tree) = SIDE_TREE.with(|t| t.borrow().clone()) { tree.show_path(&p); }
     }
     schedule_status(ui);
@@ -1344,10 +1362,17 @@ fn save_session(ui: &Ui) {
 
 fn close_tab(ui: &Rc<Ui>, g: &Rc<Group>) {
     if ui.groups.borrow().len() <= 1 { ui.win.close(); return; }
+    // fechar uma aba de fundo não pode tirar o usuário da aba atual: o clique no X
+    // seleciona a aba antes de fechar, então o destino de volta é a aba anterior
+    let stay = current_group(ui).filter(|c| !Rc::ptr_eq(c, g))
+        .or_else(|| ui.prev_group.borrow().as_ref().and_then(|w| w.upgrade()).filter(|c| !Rc::ptr_eq(c, g)));
     // a aba que fecha não pode continuar capturando a digitação da que ficar na frente
     for p in g.panes.borrow().iter() { p.sbar.set_key_capture_widget(None::<&gtk::ApplicationWindow>); }
     if let Some(i) = ui.nb.page_num(&g.root) { ui.nb.remove_page(Some(i)); }
     ui.groups.borrow_mut().retain(|x| !Rc::ptr_eq(x, g));
+    if let Some(c) = &stay {
+        if let Some(i) = ui.nb.page_num(&c.root) { ui.nb.set_current_page(Some(i)); }
+    }
     ui.nb.set_show_tabs(ui.groups.borrow().len() > 1);
     refresh_search_capture(ui);
     if let Some(c) = current(ui) { sync_chrome(ui, &c); }
@@ -1605,7 +1630,7 @@ fn new_pane(ui: &Rc<Ui>, path: &str, group: &Rc<Group>) -> Rc<Tab> {
         compact: Cell::new(ui.b_compact.is_active() && !ui.b_mode.is_active()),
         zoom: Cell::new(ui.zoom.value()),
         zoom_set: Cell::new(false),
-        pending: RefCell::new(vec![]), last_dir: RefCell::new(None), fresh: Cell::new(false), sctl: sctl.clone(),
+        pending: RefCell::new(vec![]), last_dir: RefCell::new(None), fresh: Cell::new(false), sctl: sctl.clone(), crumb_trail: RefCell::new(None),
     });
     {
         // mudou a ordenação/agrupamento (menu ou cabeçalho da lista): lembra por pasta
@@ -1636,7 +1661,7 @@ fn new_pane(ui: &Rc<Ui>, path: &str, group: &Rc<Group>) -> Rc<Tab> {
     tab
 }
 
-fn new_tab(ui: &Rc<Ui>, path: &str) {
+fn new_tab(ui: &Rc<Ui>, path: &str, focus: bool) {
     let label = gtk::Label::builder().ellipsize(gtk::pango::EllipsizeMode::End).width_chars(10).max_width_chars(20).build();
     let close = gtk::Button::from_icon_name("window-close-symbolic");
     close.add_css_class("flat");
@@ -1649,8 +1674,23 @@ fn new_tab(ui: &Rc<Ui>, path: &str) {
     root.append(&pane.page);
     group.panes.borrow_mut().push(pane.clone());
     {
+        // intercepta o clique no X antes do Notebook: sem isso ele seleciona a aba no
+        // pressionar (e o arrastar de reordenar pode engolir o soltar), jogando o usuário
+        // para a aba que ele só queria fechar
         let (u, g) = (ui.clone(), Rc::downgrade(&group));
-        close.connect_clicked(move |_| { if let Some(g) = g.upgrade() { close_tab(&u, &g); } });
+        let legacy = gtk::EventControllerLegacy::new();
+        legacy.set_propagation_phase(gtk::PropagationPhase::Capture);
+        legacy.connect_event(move |_, ev| {
+            match ev.event_type() {
+                gtk::gdk::EventType::ButtonPress => {
+                    if let Some(g) = g.upgrade() { close_tab(&u, &g); }
+                    glib::Propagation::Stop
+                }
+                gtk::gdk::EventType::ButtonRelease => glib::Propagation::Stop,
+                _ => glib::Propagation::Proceed,
+            }
+        });
+        close.add_controller(legacy);
     }
     ui.groups.borrow_mut().push(group.clone());
     {
@@ -1666,10 +1706,16 @@ fn new_tab(ui: &Rc<Ui>, path: &str) {
     let idx = ui.nb.append_page(&root, Some(&head));
     ui.nb.set_tab_reorderable(&root, true);
     ui.nb.set_show_tabs(ui.groups.borrow().len() > 1);
-    ui.nb.set_current_page(Some(idx));
-    // a aba nova nasce na frente: é ela que passa a receber a digitação da pesquisa rápida
-    refresh_search_capture(ui);
+    if focus {
+        ui.nb.set_current_page(Some(idx));
+        refresh_search_capture(ui);
+    }
     dir_changed(ui, &pane);
+    if !focus {
+        // aba em segundo plano: dir_changed mexe no chrome da aba nova; devolve o da aba atual
+        if let Some(t) = current(ui) { sync_chrome(ui, &t); }
+        refresh_search_capture(ui);
+    }
 }
 
 thread_local! { static SIDE_TREE: RefCell<Option<Rc<sidetree::SideTree>>> = const { RefCell::new(None) }; }
@@ -1798,7 +1844,7 @@ fn install_crumb_menu(ui: &Rc<Ui>, b: &gtk::ToggleButton, path: PathBuf, is_curr
     b.add_controller(gesture);
 }
 
-fn crumbs(ui: &Rc<Ui>, bx: &gtk::Box, path: &Path, go: &Rc<dyn Fn(PathBuf)>) {
+fn crumbs(ui: &Rc<Ui>, bx: &gtk::Box, path: &Path, trail: &Path, go: &Rc<dyn Fn(PathBuf)>) {
     while let Some(c) = bx.first_child() { bx.remove(&c); }
     if crate::network::is_dir(path) {
         // pasta virtual: mostra só "Rede", sem o caminho interno do cache
@@ -1828,7 +1874,8 @@ fn crumbs(ui: &Rc<Ui>, bx: &gtk::Box, path: &Path, go: &Rc<dyn Fn(PathBuf)>) {
         bx.append(&b);
         return;
     }
-    let comps: Vec<_> = path.components().collect();
+    let shown = if trail.starts_with(path) { trail } else { path };
+    let comps: Vec<_> = shown.components().collect();
     let mut acc = PathBuf::new();
     for (i, comp) in comps.iter().enumerate() {
         acc.push(comp);
@@ -1836,12 +1883,14 @@ fn crumbs(ui: &Rc<Ui>, bx: &gtk::Box, path: &Path, go: &Rc<dyn Fn(PathBuf)>) {
             std::path::Component::RootDir => "/".to_string(),
             c => c.as_os_str().to_string_lossy().into_owned(),
         };
-        let last = i + 1 == comps.len();
+        let last = acc == path;
         let b = gtk::ToggleButton::with_label(&label);
         b.add_css_class("flat");
         if last {
             b.set_active(true);
             b.add_css_class("gv-crumb-current");
+        } else if acc.starts_with(path) {
+            b.add_css_class("gv-crumb-forward"); // à frente do atual: continua clicável para avançar de volta
         }
         b.set_tooltip_text(Some(&acc.to_string_lossy()));
         let (g, target) = (go.clone(), acc.clone());
@@ -2088,7 +2137,7 @@ fn media_mounted(ui: &Rc<Ui>, m: &gio::Mount) {
     let Some(root) = m.root().path() else { return };
     let open_folder = {
         let (u, r) = (ui.clone(), root.clone());
-        Rc::new(move || new_tab(&u, &r.to_string_lossy()))
+        Rc::new(move || new_tab(&u, &r.to_string_lossy(), true))
     };
     if !cfg.media_detect_content {
         if cfg.media_auto_open { open_folder(); }
@@ -2126,7 +2175,7 @@ fn media_mounted(ui: &Rc<Ui>, m: &gio::Mount) {
                     ok.add_css_class("suggested-action");
                     { let w = win.clone(); cancel.connect_clicked(move |_| w.close()); }
                     { let (w, u, r) = (win.clone(), u.clone(), root2.clone());
-                      folder.connect_clicked(move |_| { w.close(); new_tab(&u, &r.to_string_lossy()); }); }
+                      folder.connect_clicked(move |_| { w.close(); new_tab(&u, &r.to_string_lossy(), true); }); }
                     { let w = win.clone(); ok.connect_clicked(move |_| { w.close(); launch(); }); }
                     btns.append(&cancel);
                     btns.append(&folder);
@@ -2138,7 +2187,7 @@ fn media_mounted(ui: &Rc<Ui>, m: &gio::Mount) {
                     launch();
                 }
             }
-            None => if cfg.media_auto_open { new_tab(&u, &root2.to_string_lossy()); },
+            None => if cfg.media_auto_open { new_tab(&u, &root2.to_string_lossy(), true); },
         }
     });
 }
@@ -2168,6 +2217,50 @@ fn close_under(ui: &Rc<Ui>, root: &Path) {
             }
         }
     }
+}
+
+fn is_cinnamon_wayland() -> bool {
+    let wayland = gtk::gdk::Display::default()
+        .map_or(false, |d| d.backend().is_wayland());
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_lowercase();
+    wayland && desktop.contains("cinnamon")
+}
+
+// Layout dos botões da janela no Cinnamon ("menu:minimize,maximize,close" etc.)
+fn cinnamon_button_layout() -> (Vec<String>, Vec<String>) {
+    let layout = gio::SettingsSchemaSource::default()
+        .and_then(|src| src.lookup("org.cinnamon.desktop.wm.preferences", true))
+        .map(|_| gio::Settings::new("org.cinnamon.desktop.wm.preferences").string("button-layout").to_string())
+        .filter(|l| l.contains(':'))
+        .unwrap_or_else(|| ":minimize,maximize,close".into());
+    let mut parts = layout.splitn(2, ':');
+    let parse = |s: &str| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>();
+    (parse(parts.next().unwrap_or("")), parse(parts.next().unwrap_or("")))
+}
+
+fn window_button(win: &gtk::ApplicationWindow, id: &str) -> Option<gtk::Button> {
+    let (icon, tip) = match id {
+        "minimize" => ("window-minimize-symbolic", i18n::tr("win_minimize")),
+        "maximize" => ("window-maximize-symbolic", i18n::tr("win_maximize")),
+        "close" => ("window-close-symbolic", i18n::tr("win_close")),
+        _ => return None, // menu/spacer: sem equivalente direto
+    };
+    let b = gtk::Button::from_icon_name(icon);
+    // classes padrão do GTK (titlebutton + close/minimize/maximize) para o tema conseguir
+    // estilizar como os windowcontrols dele; gv-win-* para ajuste fino só do Gaveta
+    b.add_css_class("titlebutton");
+    b.add_css_class(id);
+    b.add_css_class("gv-winbtn");
+    b.add_css_class(&format!("gv-win-{id}"));
+    b.set_tooltip_text(Some(&tip));
+    let w = win.clone();
+    let id = id.to_string();
+    b.connect_clicked(move |_| match id.as_str() {
+        "minimize" => w.minimize(),
+        "maximize" => if w.is_maximized() { w.unmaximize() } else { w.maximize() },
+        _ => w.close(),
+    });
+    Some(b)
 }
 
 pub fn build(app: &gtk::Application, arg: Option<&str>, select: Vec<PathBuf>) {
@@ -2208,7 +2301,22 @@ pub fn build(app: &gtk::Application, arg: Option<&str>, select: Vec<PathBuf>) {
     }
     let win = gtk::ApplicationWindow::builder().application(app)
         .default_width(cfg.window_width).default_height(cfg.window_height).maximized(cfg.maximized).title(path).build();
+    win.add_css_class("gv-window");
     crate::filednd::track_modifiers(&win);
+    // Cinnamon no Wayland não fornece decoração do servidor: sem barra própria, o GTK desenha uma
+    // genérica, mais alta e com botões fora do layout do tema. Com HeaderBar própria, os botões
+    // seguem o button-layout do Cinnamon e a altura é a da barra do tema GTK.
+    let title_label = if cfg.own_titlebar_wayland && is_cinnamon_wayland() {
+        let label = gtk::Label::builder().ellipsize(gtk::pango::EllipsizeMode::Middle).build();
+        label.add_css_class("title");
+        let bar = gtk::HeaderBar::builder().show_title_buttons(false).title_widget(&label).build();
+        bar.add_css_class("gv-titlebar");
+        let (left, right) = cinnamon_button_layout();
+        for id in &left { if let Some(b) = window_button(&win, id) { bar.pack_start(&b); } }
+        for id in right.iter().rev() { if let Some(b) = window_button(&win, id) { bar.pack_end(&b); } }
+        win.set_titlebar(Some(&bar));
+        Some(label)
+    } else { None };
 
     let zoom = gtk::Adjustment::new(default_zoom(&cfg, cfg.list_view, false), 48.0, 192.0, 4.0, 16.0, 0.0);
     let hue = gtk::Adjustment::new(0.0, 0.0, 360.0, 1.0, 15.0, 0.0);
@@ -2232,7 +2340,7 @@ pub fn build(app: &gtk::Application, arg: Option<&str>, select: Vec<PathBuf>) {
         win: win.clone(), nb: nb.clone(), groups: RefCell::new(vec![]), zoom: zoom.clone(), hue: hue.clone(),
         acts: Rc::new(RefCell::new(actions::load(cfg.nemo_compat))), bc: gtk::Box::new(gtk::Orientation::Horizontal, 0), status: status.clone(),
         b_mode: b_mode.clone(), b_compact: b_compact.clone(), b_search: b_search.clone(), b_split: b_split.clone(), folders: RefCell::new(FolderViews::load()),
-        remember: Cell::new(cfg.remember_folder_views), applying: Cell::new(false), status_pending: Cell::new(false), show_hidden: Rc::new(Cell::new(cfg.show_hidden)), clip: RefCell::new(None), undo_stack: RefCell::new(vec![]), redo_stack: RefCell::new(vec![]), restoring: Cell::new(false),
+        remember: Cell::new(cfg.remember_folder_views), applying: Cell::new(false), status_pending: Cell::new(false), show_hidden: Rc::new(Cell::new(cfg.show_hidden)), clip: RefCell::new(None), undo_stack: RefCell::new(vec![]), redo_stack: RefCell::new(vec![]), restoring: Cell::new(false), title_label, prev_group: RefCell::new(None),
     });
 
     // ações unificadas diretamente em `win`
@@ -2513,6 +2621,7 @@ pub fn build(app: &gtk::Application, arg: Option<&str>, select: Vec<PathBuf>) {
         let u2 = ui.clone();
         b_split.connect_toggled(move |_| { if !u2.applying.get() { toggle_split(&u2); } });
         nb.connect_switch_page(move |_, page, _| {
+            if let Some(prev) = current_group(&u) { *u.prev_group.borrow_mut() = Some(Rc::downgrade(&prev)); }
             let g = u.groups.borrow().iter().find(|g| g.root.upcast_ref::<gtk::Widget>() == page).cloned();
             let t = g.and_then(|g| g.panes.borrow().get(g.active.get()).cloned());
             // durante o sinal a página atual do Notebook pode ainda ser a anterior: usa a página
@@ -2546,7 +2655,7 @@ pub fn build(app: &gtk::Application, arg: Option<&str>, select: Vec<PathBuf>) {
         let u = ui.clone();
         Rc::new(move || {
             let p = current(&u).and_then(|t| tab_path(&t)).unwrap_or_else(glib::home_dir);
-            new_tab(&u, &p.to_string_lossy());
+            new_tab(&u, &p.to_string_lossy(), true);
         })
     };
     let close_current: Rc<dyn Fn()> = {
@@ -2714,7 +2823,7 @@ pub fn build(app: &gtk::Application, arg: Option<&str>, select: Vec<PathBuf>) {
         },
         open_new_tab: {
             let u = ui.clone();
-            Rc::new(move |p| new_tab(&u, &p.to_string_lossy()))
+            Rc::new(move |p| new_tab(&u, &p.to_string_lossy(), false))
         },
         open_new_window: Rc::new(|p| {
             if let Ok(exe) = std::env::current_exe() {
@@ -2994,7 +3103,7 @@ pub fn build(app: &gtk::Application, arg: Option<&str>, select: Vec<PathBuf>) {
             let p = PathBuf::from(path);
             match verb.as_str() {
                 "open" => navigate(&u, &gio::File::for_path(&p)),
-                "tab" => { if favorites::is_dir(&p) { favorites::sync(); } new_tab(&u, &p.to_string_lossy()); }
+                "tab" => { if favorites::is_dir(&p) { favorites::sync(); } new_tab(&u, &p.to_string_lossy(), false); }
                 "window" => {
                     if favorites::is_dir(&p) { favorites::sync(); }
                     if let Ok(exe) = std::env::current_exe() { let _ = std::process::Command::new(exe).arg(&p).spawn(); }
@@ -3140,7 +3249,7 @@ pub fn build(app: &gtk::Application, arg: Option<&str>, select: Vec<PathBuf>) {
         let u = ui.clone();
         act("open-tab", Rc::new(move || {
             let Some(t) = current(&u) else { return };
-            for p in selected_paths(&t).iter().filter(|p| p.is_dir()) { new_tab(&u, &p.to_string_lossy()); }
+            for p in selected_paths(&t).iter().filter(|p| p.is_dir()) { new_tab(&u, &p.to_string_lossy(), false); }
         }));
     }
     {
@@ -3362,7 +3471,7 @@ pub fn build(app: &gtk::Application, arg: Option<&str>, select: Vec<PathBuf>) {
     if !session.is_empty() {
         ui.restoring.set(true);
         for group in &session {
-            new_tab(&ui, &group[0]);
+            new_tab(&ui, &group[0], true);
             if group.len() > 1 {
                 toggle_split(&ui);
                 navigate(&ui, &gio::File::for_path(&group[1]));
@@ -3376,7 +3485,7 @@ pub fn build(app: &gtk::Application, arg: Option<&str>, select: Vec<PathBuf>) {
         ui.restoring.set(false);
         save_session(&ui);
     } else {
-        new_tab(&ui, path);
+        new_tab(&ui, path, true);
         if cfg.always_dual_pane { toggle_split(&ui); if let Some(g) = current_group(&ui) { activate_pane(&ui, &g, 0); } }
     }
     if !select.is_empty() { if let Some(t) = current(&ui) { select_after(&t, select); } }

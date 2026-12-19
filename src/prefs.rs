@@ -198,6 +198,9 @@ pub fn open(
 
     // Aparência
     let (p, b) = make_page(&i18n::tr("cat_appearance"));
+    option(&b, &cfg, &i18n::tr("pref_own_titlebar"), |s| s.own_titlebar_wayland, |s, v| s.own_titlebar_wayland = v, None);
+    { let hint = gtk::Label::builder().label(i18n::tr("pref_own_titlebar_hint")).xalign(0.0).wrap(true).build();
+      hint.add_css_class("dim-label"); b.append(&hint); }
     section(&b, &i18n::tr("heading_theme"));
     b.append(&prefs_extra::theme_selector(&cfg));
     section(&b, &i18n::tr("heading_icons"));

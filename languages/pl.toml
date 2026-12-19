@@ -701,3 +701,8 @@
 "cell_auto" = "Automatyczny"
 "cell_beside_label" = "Tekst obok"
 "cell_size_hint" = "Automatyczny podąża za powiększeniem i motywem. Rozmiar ustawiony tutaj ma pierwszeństwo przed motywem."
+"pref_own_titlebar" = "Własny pasek tytułu w Wayland"
+"pref_own_titlebar_hint" = "Tam, gdzie kompozytor nie rysuje dekoracji okna (Cinnamon w Wayland), Gaveta rysuje własny pasek, z przyciskami w pozycji ustawionej w Cinnamon."
+"win_minimize" = "Minimalizuj"
+"win_maximize" = "Maksymalizuj"
+"win_close" = "Zamknij"

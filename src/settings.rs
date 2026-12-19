@@ -149,6 +149,7 @@ pub struct Settings {
     #[serde(default)] pub cell_h_compact: i32,
     #[serde(default)] pub cell_w_list: i32, // largura da coluna Nome
     #[serde(default)] pub cell_h_list: i32, // altura da linha
+    #[serde(default = "default_true")] pub own_titlebar_wayland: bool, // barra de título própria onde o compositor não decora (Cinnamon Wayland)
     #[serde(default)] pub cell_w_beside: i32,
     #[serde(default)] pub cell_h_beside: i32,
 
@@ -180,7 +181,7 @@ impl Default for Settings {
             delete_key_bypasses_trash: false, media_automount: true, media_auto_open: true, media_autorun_ask: true,
             media_close_on_unmount: false, media_detect_content: true, text_beside_icons: false,
             session_tabs: vec![], session_active: 0,
-            cell_w_icons: 0, cell_h_icons: 0, cell_w_compact: 0, cell_h_compact: 0,
+            own_titlebar_wayland: true, cell_w_icons: 0, cell_h_icons: 0, cell_w_compact: 0, cell_h_compact: 0,
             cell_w_list: 0, cell_h_list: 0, cell_w_beside: 0, cell_h_beside: 0,
             start_in_last_folder: false, last_folder: String::new(), start_in_selected_folder: false, start_folder: String::new(), bottom_height: 0, symbolic_sidebar: false, symbolic_buttons: false, disabled_menu: vec![], gaveta_disabled_nemo: vec![], context_icons: "color".into(), nemo_compat: true, bulk_command: "bulky %F".into(), remember_folder_views: true, gtk_theme: String::new(), language: String::new(), archive_tool: default_archive_tool(), archive_format: default_archive_format(), archive_level: default_archive_level(), archive_custom_add: String::new(), archive_custom_extract: String::new(), archive_custom_extract_to: String::new(), mosaic_per_theme: false, toolbar_left: vec![], toolbar_right: vec![], hue_rainbow: true, corner_mode: "css".into(), corner_areas: Default::default(), corner_blends: Default::default(), category_remove_action: "ask".into(), text_font: String::new(), text_style: String::new(), text_size: 0.0, text_lines: 3, size_side: 0.0, size_menu: 0.0, size_icons: 0.0, panel_disabled: vec![], panel_shortcuts: vec![], plugins_enabled: vec![], mosaic: Mosaic::default(),
         }

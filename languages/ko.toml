@@ -690,3 +690,8 @@
 "cell_auto" = "자동"
 "cell_beside_label" = "옆에 텍스트"
 "cell_size_hint" = "자동은 확대/축소와 테마를 따릅니다. 여기서 설정한 크기가 테마보다 우선합니다."
+"pref_own_titlebar" = "Wayland에서 자체 제목 표시줄"
+"pref_own_titlebar_hint" = "컴포지터가 창 장식을 그리지 않는 곳(Wayland의 Cinnamon)에서는 Gaveta가 자체 표시줄을 그리며, 버튼은 Cinnamon에 설정된 위치에 배치됩니다."
+"win_minimize" = "최소화"
+"win_maximize" = "최대화"
+"win_close" = "닫기"

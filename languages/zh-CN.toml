@@ -689,3 +689,8 @@
 "cell_auto" = "自动"
 "cell_beside_label" = "图标旁文本"
 "cell_size_hint" = "自动会跟随缩放和主题。在此处设置的大小优先于主题。"
+"pref_own_titlebar" = "在 Wayland 上使用自有标题栏"
+"pref_own_titlebar_hint" = "在合成器不绘制窗口装饰的地方（Wayland 上的 Cinnamon），Gaveta 会绘制自己的标题栏，按钮位于 Cinnamon 中配置的位置。"
+"win_minimize" = "最小化"
+"win_maximize" = "最大化"
+"win_close" = "关闭"
