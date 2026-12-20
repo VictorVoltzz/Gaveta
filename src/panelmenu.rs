@@ -77,6 +77,9 @@ fn patch(text: &str, exe: &str, items: &[&Shortcut]) -> String {
         if let Some((name, lines)) = cur.as_mut() { if name != "ours" { lines.push(line.to_string()); } continue; }
         if in_entry {
             if let Some(v) = t.strip_prefix("Actions=") { kept_actions.extend(v.split(';').filter(|a| !a.is_empty() && !a.starts_with(PREFIX)).map(str::to_string)); continue; }
+            // o Exec tem de apontar para o binário atual: preservar o antigo fazia o painel
+            // continuar abrindo a versão velha depois de atualizar o Gaveta
+            if t.starts_with("Exec=") { head.push(format!("Exec={} %U", exec_arg(exe))); continue; }
         }
         head.push(line.to_string());
     }
