@@ -85,6 +85,7 @@
 "skip" = "Pular"
 "keep_both" = "Manter os dois"
 "merge" = "Mesclar"
+"merge_replace_inside" = "Substituir também os arquivos que já existem dentro da pasta"
 "replace" = "Substituir"
 "writing_device" = "Gravando no dispositivo…"
 "progress_of" = "{done} de {total}"

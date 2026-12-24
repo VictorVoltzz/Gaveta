@@ -74,7 +74,6 @@ struct Ui {
     applying: Cell<bool>,
     status_pending: Cell<bool>,
     show_hidden: Rc<Cell<bool>>,
-    clip: RefCell<Option<(Vec<PathBuf>, bool)>>,
     undo_stack: RefCell<Vec<UndoOp>>,
     redo_stack: RefCell<Vec<UndoOp>>,
     restoring: Cell<bool>, // restaurando a sessão: não regravar as abas pela metade
@@ -157,17 +156,107 @@ fn select_in_views_of(ui: &Ui, dest: &Path, paths: Vec<PathBuf>) {
     for t in tabs { if tab_path(&t).as_deref() == Some(dest) { select_after(&t, paths.clone()); } }
 }
 
-// Copiar/recortar: guarda os itens no clipboard interno (para o Colar do Gaveta) e também põe o caminho
-// deles como texto na área de transferência do sistema, um por linha, como o Nemo faz — assim, colar numa
-// caixa de texto ou num editor cola o caminho, não o arquivo.
-fn set_clip(ui: &Ui, paths: Vec<PathBuf>, cut: bool) {
+// Copiar/recortar: clipboard de arquivos do sistema, no formato que os outros gerenciadores
+// entendem — `x-special/gnome-copied-files` (com copy/cut), `text/uri-list` e, para colar numa
+// caixa de texto, os caminhos como texto, um por linha. É isso que faz colar funcionar em outra
+// janela do Gaveta (que pode ser outro processo) e em outros programas; antes só havia um
+// clipboard interno por janela e o texto dos caminhos. O estado interno é global ao processo e
+// só serve de reserva e para o visual do recorte: ele só muda ao copiar/recortar de novo ou ao
+// colar um recorte — excluir outro arquivo não desfaz o recorte.
+thread_local! {
+    static CLIP: RefCell<Option<(Vec<PathBuf>, bool)>> = const { RefCell::new(None) };
+}
+pub(crate) fn clip_get() -> Option<(Vec<PathBuf>, bool)> { CLIP.with(|c| c.borrow().clone()) }
+fn clip_clear() {
+    CLIP.with(|c| *c.borrow_mut() = None);
+    crate::icon::set_cut_paths(vec![]);
+}
+// Há algo colável? (interno ou clipboard do sistema com arquivos, ex. copiado no Nemo)
+pub(crate) fn clip_available() -> bool {
+    clip_get().is_some() || gdk::Display::default().map_or(false, |d| {
+        let f = d.clipboard().formats();
+        f.contain_mime_type("x-special/gnome-copied-files") || f.contain_mime_type("text/uri-list")
+    })
+}
+pub(crate) fn uri_list(paths: &[PathBuf]) -> String {
+    paths.iter().map(|p| gio::File::for_path(p).uri().to_string()).collect::<Vec<_>>().join("\r\n") + "\r\n"
+}
+fn parse_clip(mime: &str, data: &[u8]) -> Option<(Vec<PathBuf>, bool)> {
+    let text = String::from_utf8_lossy(data);
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let cut = if mime == "x-special/gnome-copied-files" {
+        match lines.next()? { "cut" => true, "copy" => false, _ => return None }
+    } else { false };
+    let paths: Vec<PathBuf> = lines.filter_map(|l| gio::File::for_uri(l).path()).collect();
+    if paths.is_empty() { None } else { Some((paths, cut)) }
+}
+// Lê o clipboard do sistema (assíncrono) e entrega (caminhos, recorte?); sem arquivos lá,
+// cai para o estado interno. Recorte colado é consumido por quem chama, via `clip_consumed`.
+fn with_clip(cb: impl FnOnce(Option<(Vec<PathBuf>, bool)>) + 'static) {
+    let Some(d) = gdk::Display::default() else { cb(clip_get()); return };
+    let clipboard = d.clipboard();
+    let f = clipboard.formats();
+    if !f.contain_mime_type("x-special/gnome-copied-files") && !f.contain_mime_type("text/uri-list") {
+        cb(clip_get());
+        return;
+    }
+    glib::spawn_future_local(async move {
+        let mut got = None;
+        if let Ok((stream, mime)) = clipboard.read_future(&["x-special/gnome-copied-files", "text/uri-list"], glib::Priority::DEFAULT).await {
+            let mut data = Vec::new();
+            loop {
+                match stream.read_bytes_future(65536, glib::Priority::DEFAULT).await {
+                    Ok(b) if !b.is_empty() => data.extend_from_slice(&b),
+                    _ => break,
+                }
+            }
+            got = parse_clip(&mime, &data);
+        }
+        cb(got.or_else(clip_get));
+    });
+}
+// Recorte colado: some do estado interno, do visual e do clipboard do sistema (não cola de novo).
+fn clip_consumed() {
+    clip_clear();
+    if let Some(d) = gdk::Display::default() { let _ = d.clipboard().set_content(None::<&gdk::ContentProvider>); }
+}
+
+#[cfg(test)]
+mod clip_tests {
+    use super::parse_clip;
+    use std::path::PathBuf;
+    #[test]
+    fn gnome_cut_and_copy() {
+        let (paths, cut) = parse_clip("x-special/gnome-copied-files", b"cut\nfile:///tmp/a%20b.txt\nfile:///tmp/c\n").unwrap();
+        assert!(cut);
+        assert_eq!(paths, vec![PathBuf::from("/tmp/a b.txt"), PathBuf::from("/tmp/c")]);
+        let (_, cut) = parse_clip("x-special/gnome-copied-files", b"copy\nfile:///tmp/c\n").unwrap();
+        assert!(!cut);
+    }
+    #[test]
+    fn uri_list_is_copy() {
+        let (paths, cut) = parse_clip("text/uri-list", b"# comentario\r\nfile:///tmp/x\r\n").unwrap();
+        assert!(!cut);
+        assert_eq!(paths, vec![PathBuf::from("/tmp/x")]);
+        assert!(parse_clip("text/uri-list", b"https://exemplo.com/a.png\r\n").is_none());
+    }
+}
+
+fn set_clip(_ui: &Ui, paths: Vec<PathBuf>, cut: bool) {
     if paths.is_empty() { return; }
     crate::icon::set_cut_paths(if cut { paths.clone() } else { vec![] });
     if let Some(d) = gdk::Display::default() {
+        let uris = uri_list(&paths);
+        let gnome = format!("{}\n{}", if cut { "cut" } else { "copy" }, uris.replace("\r\n", "\n"));
         let text = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n");
-        d.clipboard().set_text(&text);
+        let provider = gdk::ContentProvider::new_union(&[
+            gdk::ContentProvider::for_bytes("x-special/gnome-copied-files", &glib::Bytes::from(gnome.as_bytes())),
+            gdk::ContentProvider::for_bytes("text/uri-list", &glib::Bytes::from(uris.as_bytes())),
+            gdk::ContentProvider::for_bytes("text/plain;charset=utf-8", &glib::Bytes::from(text.as_bytes())),
+        ]);
+        let _ = d.clipboard().set_content(Some(&provider));
     }
-    *ui.clip.borrow_mut() = Some((paths, cut));
+    CLIP.with(|c| *c.borrow_mut() = Some((paths, cut)));
 }
 
 // ---------- desfazer / refazer ----------
@@ -509,27 +598,33 @@ fn download_recorded(ui: &Rc<Ui>, uris: Vec<String>, dest: PathBuf, clear_redo: 
 // Cola o que foi copiado/recortado dentro de `dest` (pasta atual, ou a de um breadcrumb). Não cola uma
 // pasta dentro dela mesma nem dentro de uma subpasta dela, e mover para onde já está não faz nada.
 fn paste_into(ui: &Rc<Ui>, dest: PathBuf) {
-    let Some((srcs, cut)) = ui.clip.borrow().clone() else { return };
-    let srcs: Vec<PathBuf> = srcs.into_iter()
-        .filter(|s| !(cut && s.parent() == Some(dest.as_path())) && !dest.starts_with(s))
-        .collect();
-    if srcs.is_empty() { return; }
-    if cut { *ui.clip.borrow_mut() = None; crate::icon::set_cut_paths(vec![]); }
-    let (u, d) = (ui.clone(), dest.clone());
-    let on_done: Rc<dyn Fn(Vec<PathBuf>)> = Rc::new(move |paths| select_in_views_of(&u, &d, paths));
-    transfer_recorded(ui, srcs, dest, cut, on_done);
+    let ui = ui.clone();
+    with_clip(move |clip| {
+        let Some((srcs, cut)) = clip else { return };
+        let srcs: Vec<PathBuf> = srcs.into_iter()
+            .filter(|s| !(cut && s.parent() == Some(dest.as_path())) && !dest.starts_with(s))
+            .collect();
+        if srcs.is_empty() { return; }
+        if cut { clip_consumed(); }
+        let (u, d) = (ui.clone(), dest.clone());
+        let on_done: Rc<dyn Fn(Vec<PathBuf>)> = Rc::new(move |paths| select_in_views_of(&u, &d, paths));
+        transfer_recorded(&ui, srcs, dest, cut, on_done);
+    });
 }
 
 // Como `paste_into`, mas cria links simbólicos em vez de copiar/mover.
 fn paste_link_into(ui: &Rc<Ui>, dest: PathBuf) {
-    let Some((srcs, _)) = ui.clip.borrow().clone() else { return };
-    let srcs: Vec<PathBuf> = srcs.into_iter().filter(|s| !dest.starts_with(s)).collect();
-    if srcs.is_empty() { return; }
-    let made = wa::create_links(&srcs, &dest);
-    if !made.is_empty() {
-        record_undo(ui, UndoOp { kind: UndoKind::Link, pairs: srcs.iter().cloned().zip(made.iter().cloned()).collect(), created_dir: false });
-        select_in_views_of(ui, &dest, made);
-    }
+    let ui = ui.clone();
+    with_clip(move |clip| {
+        let Some((srcs, _)) = clip else { return };
+        let srcs: Vec<PathBuf> = srcs.into_iter().filter(|s| !dest.starts_with(s)).collect();
+        if srcs.is_empty() { return; }
+        let made = wa::create_links(&srcs, &dest);
+        if !made.is_empty() {
+            record_undo(&ui, UndoOp { kind: UndoKind::Link, pairs: srcs.iter().cloned().zip(made.iter().cloned()).collect(), created_dir: false });
+            select_in_views_of(&ui, &dest, made);
+        }
+    });
 }
 
 // Terminal padrão da sessão: nada de prioridade fixa por um ambiente (antes o "Executar no terminal"
@@ -754,6 +849,7 @@ fn open_file_path(ui: &Rc<Ui>, p: PathBuf) {
 }
 
 fn selected_paths(t: &Tab) -> Vec<PathBuf> {
+    if t.adv.showing() { return t.adv.selected_paths(); }
     let bits = t.sel.selection();
     (0..bits.size() as u32)
         .filter_map(|n| t.sel.item(bits.nth(n)).and_downcast::<gio::FileInfo>())
@@ -851,6 +947,7 @@ fn do_trash(ui: &Rc<Ui>, paths: Vec<PathBuf>) {
         }
     }
     record_undo(ui, UndoOp { kind: UndoKind::Trash, pairs, created_dir: false });
+    if let Some(t) = current(ui) { t.adv.refresh(); }
     if !failed.is_empty() {
         confirm_delete_always(ui, failed, &i18n::tr("trash_failed"));
     }
@@ -1229,7 +1326,7 @@ fn schedule_status(ui: &Rc<Ui>) {
     glib::idle_add_local_once(move || {
         ui.status_pending.set(false);
         if let Some(t) = current(&ui) {
-            ui.status.set_text(&status_text(&t.sel));
+            ui.status.set_text(&status_text(if t.adv.showing() { &t.adv.sel } else { &t.sel }));
             refresh_preview_now(&ui);
         }
     });
@@ -1641,6 +1738,7 @@ fn new_pane(ui: &Rc<Ui>, path: &str, group: &Rc<Group>) -> Rc<Tab> {
     tab.stack.set_visible_child_name(mode_name(&tab));
     { let (u, t) = (ui.clone(), tab.clone()); dir.connect_file_notify(move |_| dir_changed(&u, &t)); }
     { let u = ui.clone(); sel.connect_selection_changed(move |_, _, _| schedule_status(&u)); }
+    { let u = ui.clone(); tab.adv.sel.connect_selection_changed(move |_, _, _| schedule_status(&u)); }
     {
         let (u, t) = (ui.clone(), Rc::downgrade(&tab));
         sel.connect_items_changed(move |_, _, _, _| {
@@ -1800,7 +1898,7 @@ fn install_crumb_menu(ui: &Rc<Ui>, b: &gtk::ToggleButton, path: PathBuf, is_curr
         .build();
     let (u, pop) = (Rc::downgrade(ui), popover);
     gesture.connect_pressed(move |g, _n, x, y| {
-        let Some(u) = u.upgrade() else { return };
+        let Some(_u) = u.upgrade() else { return };
         g.set_state(gtk::EventSequenceState::Claimed);
         use crate::ctxmenu::Entry;
         let target = path.to_string_lossy().into_owned();
@@ -1817,8 +1915,8 @@ fn install_crumb_menu(ui: &Rc<Ui>, b: &gtk::ToggleButton, path: PathBuf, is_curr
         } else {
             // "Colar" só quando há algo copiado que possa ir para esta pasta (não ela mesma, nem uma
             // subpasta dela, nem mover para onde o item já está)
-            let can_paste = u.clip.borrow().as_ref().map_or(false, |(srcs, cut)| {
-                srcs.iter().any(|s| !(*cut && s.parent() == Some(path.as_path())) && !path.starts_with(s))
+            let can_paste = clip_get().map_or_else(clip_available, |(srcs, cut)| {
+                srcs.iter().any(|s| !(cut && s.parent() == Some(path.as_path())) && !path.starts_with(s))
             });
             vec![
                 vec![
@@ -1877,7 +1975,7 @@ fn crumbs(ui: &Rc<Ui>, bx: &gtk::Box, path: &Path, trail: &Path, go: &Rc<dyn Fn(
     let shown = if trail.starts_with(path) { trail } else { path };
     let comps: Vec<_> = shown.components().collect();
     let mut acc = PathBuf::new();
-    for (i, comp) in comps.iter().enumerate() {
+    for comp in comps.iter() {
         acc.push(comp);
         let label = match comp {
             std::path::Component::RootDir => "/".to_string(),
@@ -2340,7 +2438,7 @@ pub fn build(app: &gtk::Application, arg: Option<&str>, select: Vec<PathBuf>) {
         win: win.clone(), nb: nb.clone(), groups: RefCell::new(vec![]), zoom: zoom.clone(), hue: hue.clone(),
         acts: Rc::new(RefCell::new(actions::load(cfg.nemo_compat))), bc: gtk::Box::new(gtk::Orientation::Horizontal, 0), status: status.clone(),
         b_mode: b_mode.clone(), b_compact: b_compact.clone(), b_search: b_search.clone(), b_split: b_split.clone(), folders: RefCell::new(FolderViews::load()),
-        remember: Cell::new(cfg.remember_folder_views), applying: Cell::new(false), status_pending: Cell::new(false), show_hidden: Rc::new(Cell::new(cfg.show_hidden)), clip: RefCell::new(None), undo_stack: RefCell::new(vec![]), redo_stack: RefCell::new(vec![]), restoring: Cell::new(false), title_label, prev_group: RefCell::new(None),
+        remember: Cell::new(cfg.remember_folder_views), applying: Cell::new(false), status_pending: Cell::new(false), show_hidden: Rc::new(Cell::new(cfg.show_hidden)), undo_stack: RefCell::new(vec![]), redo_stack: RefCell::new(vec![]), restoring: Cell::new(false), title_label, prev_group: RefCell::new(None),
     });
 
     // ações unificadas diretamente em `win`
@@ -2416,7 +2514,7 @@ pub fn build(app: &gtk::Application, arg: Option<&str>, select: Vec<PathBuf>) {
         let act = gio::SimpleAction::new("select-all", None);
         act.connect_activate(move |_, _| {
             if let Some(t) = current(&u) {
-                t.sel.select_all();
+                if t.adv.showing() { t.adv.sel.select_all(); } else { t.sel.select_all(); }
             }
         });
         win.add_action(&act);
@@ -2426,12 +2524,13 @@ pub fn build(app: &gtk::Application, arg: Option<&str>, select: Vec<PathBuf>) {
         let act = gio::SimpleAction::new("invert-selection", None);
         act.connect_activate(move |_, _| {
             if let Some(t) = current(&u) {
-                let total = t.sel.n_items();
+                let sel = if t.adv.showing() { &t.adv.sel } else { &t.sel };
+                let total = sel.n_items();
                 for idx in 0..total {
-                    if t.sel.is_selected(idx) {
-                        t.sel.unselect_item(idx);
+                    if sel.is_selected(idx) {
+                        sel.unselect_item(idx);
                     } else {
-                        t.sel.select_item(idx, false);
+                        sel.select_item(idx, false);
                     }
                 }
             }
@@ -3163,7 +3262,7 @@ pub fn build(app: &gtk::Application, arg: Option<&str>, select: Vec<PathBuf>) {
             let p = selected_paths(&t);
             if p.is_empty() { return; }
             // um item só: o nome vira um campo de edição no próprio lugar; vários: renomeação em lote
-            if let [one] = p.as_slice() { wa::inline_rename(&u, &t, one.clone()); return; }
+            if let [one] = p.as_slice() { if !t.adv.showing() { wa::inline_rename(&u, &t, one.clone()); return; } }
             let (tab, u2) = (t.clone(), u.clone());
             bulk::open(u.win.upcast_ref(), p, Rc::new(move |pairs| {
                 record_undo(&u2, UndoOp { kind: UndoKind::Rename, pairs: pairs.clone(), created_dir: false });

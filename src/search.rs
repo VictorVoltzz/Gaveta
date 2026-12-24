@@ -99,6 +99,7 @@ fn info_for(h: &Hit) -> gio::FileInfo {
     };
     info.set_icon(&icon);
     if let Ok(dt) = glib::DateTime::from_unix_local(h.mtime) { info.set_modification_date_time(&dt); }
+    if let Ok(m) = std::fs::metadata(&h.path) { info.set_size(m.len() as i64); }
     info.set_attribute_object("standard::file", &gio::File::for_path(&h.path));
     info
 }
@@ -120,6 +121,7 @@ fn location_text(p: &Path) -> String {
 pub struct AdvSearch {
     pub bar: gtk::Box,
     pub results: gtk::ScrolledWindow,
+    pub sel: gtk::MultiSelection,
     store: gio::ListStore,
     name_entry: gtk::Entry,
     content_entry: gtk::Entry,
@@ -190,7 +192,7 @@ impl AdvSearch {
         // lista de resultados
         let store = gio::ListStore::new::<gio::FileInfo>();
         let sort_model = gtk::SortListModel::new(Some(store.clone()), None::<gtk::Sorter>);
-        let selection = gtk::SingleSelection::new(Some(sort_model.clone()));
+        let selection = gtk::MultiSelection::new(Some(sort_model.clone()));
         let view = gtk::ColumnView::new(Some(selection.clone()));
         view.set_show_row_separators(false);
         sort_model.set_sorter(view.sorter().as_ref());
@@ -213,22 +215,33 @@ impl AdvSearch {
         let pop_destroy = popover.clone();
         view.connect_destroy(move |_| pop_destroy.unparent());
 
-        // cada célula: duplo clique/Enter abre; botão direito mostra "Abrir" e "Abrir pasta que contém"
+        // botão direito: menu de contexto completo dos selecionados (o mesmo da lista principal,
+        // via ações win.* que leem a seleção da busca) + "Abrir pasta que contém"
         let attach_menu = {
-            let (pop, cur) = (popover.clone(), current.clone());
+            let (pop, cur, sel) = (popover.clone(), current.clone(), selection.clone());
             Rc::new(move |cell: &gtk::Widget, info: &gio::FileInfo| {
-                let (pop, cur, p) = (pop.clone(), cur.clone(), path_of(info));
+                let (pop, cur, sel, p) = (pop.clone(), cur.clone(), sel.clone(), path_of(info));
                 let g = gtk::GestureClick::builder().button(3).build();
                 let cell_w = cell.downgrade();
                 g.connect_pressed(move |g, _, x, y| {
                     let (Some(p), Some(cell)) = (p.clone(), cell_w.upgrade()) else { return };
                     g.set_state(gtk::EventSequenceState::Claimed);
+                    // clicar com o direito fora da seleção seleciona só este item, como na lista
+                    let pos = (0..sel.n_items()).find(|&i| sel.item(i).and_downcast::<gio::FileInfo>()
+                        .and_then(|i| path_of(&i)).as_ref() == Some(&p));
+                    if let Some(pos) = pos { if !sel.is_selected(pos) { sel.select_item(pos, true); } }
                     *cur.borrow_mut() = Some(p);
-                    use crate::{ctxmenu::Entry, menu::icon_for};
-                    crate::ctxmenu::set_sections(&pop, vec![vec![
-                        Entry::new(i18n::tr("open"), icon_for(&["document-open"]), "res.open"),
-                        Entry::new(i18n::tr("open_containing"), icon_for(&["folder-open", "folder"]), "res.reveal"),
-                    ]]);
+                    let bits = sel.selection();
+                    let files: Vec<gio::FileInfo> = (0..bits.size() as u32)
+                        .filter_map(|n| sel.item(bits.nth(n)).and_downcast::<gio::FileInfo>()).collect();
+                    let mut sections = crate::menu::build(&files, &[]);
+                    if files.len() == 1 {
+                        use crate::{ctxmenu::Entry, menu::icon_for};
+                        if let Some(first) = sections.first_mut() {
+                            first.push(Entry::new(i18n::tr("open_containing"), icon_for(&["folder-open", "folder"]), "res.reveal"));
+                        }
+                    }
+                    crate::ctxmenu::set_sections(&pop, sections);
                     if let Some(b) = cell.compute_bounds(pop.parent().as_ref().unwrap_or(&cell)) {
                         pop.set_pointing_to(Some(&gtk::gdk::Rectangle::new((b.x() + x as f32) as i32, (b.y() + y as f32) as i32, 1, 1)));
                     }
@@ -299,7 +312,7 @@ impl AdvSearch {
         let results = gtk::ScrolledWindow::builder().child(&view).vexpand(true).build();
 
         let s = Rc::new(AdvSearch {
-            bar, results, store, name_entry, content_entry, name_case, name_rx, content_case, content_rx, recursive, status,
+            bar, results, sel: selection, store, name_entry, content_entry, name_case, name_rx, content_case, content_rx, recursive, status,
             stack: stack.clone(), restore, root, show_hidden,
             cancel: RefCell::new(None), debounce: RefCell::new(None), generation: Cell::new(0), open: Cell::new(false),
         });
@@ -322,6 +335,23 @@ impl AdvSearch {
     }
 
     pub fn is_open(&self) -> bool { self.open.get() }
+
+    // Resultados visíveis (busca aberta e com consulta): é a seleção deles que vale para
+    // Ctrl+A, copiar, excluir, legenda etc., não a da pasta escondida atrás.
+    pub fn showing(&self) -> bool {
+        self.open.get() && self.stack.visible_child_name().as_deref() == Some("search")
+    }
+
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        let bits = self.sel.selection();
+        (0..bits.size() as u32)
+            .filter_map(|n| self.sel.item(bits.nth(n)).and_downcast::<gio::FileInfo>())
+            .filter_map(|i| path_of(&i))
+            .collect()
+    }
+
+    // Refaz a busca (ex. depois de excluir/renomear um resultado, para ele sair da lista).
+    pub fn refresh(self: &Rc<Self>) { if self.showing() { self.schedule(0); } }
 
     pub fn open(&self) {
         self.open.set(true);

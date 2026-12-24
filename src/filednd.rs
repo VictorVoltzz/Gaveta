@@ -123,6 +123,67 @@ fn collect_icons(w: &gtk::Widget, out: &mut Vec<FileIcon>) {
 }
 
 // Torna a célula uma origem de arrasto: arrasta toda a seleção (e seleciona o item se ele não estava selecionado).
+
+// No X11, a janela do ícone de arrasto precisa ser _NET_WM_WINDOW_TYPE_DND: é assim que o
+// compositor (Muffin) a reconhece e a esconde da seleção sob o cursor. Sem o tipo, o
+// Cinnamon pega o ícone em vez do painel e nunca traz o app ao foco ao arrastar sobre ele.
+// O GTK4 não marca o tipo na superfície do arrasto, então marcamos direto no X11.
+#[cfg(target_os = "linux")]
+fn mark_dnd_window(surface: &gdk::Surface) {
+    use std::ffi::{c_char, c_int, c_ulong, c_void, CString};
+    if surface.display().backend() != gdk::Backend::X11 { return; }
+    #[link(name = "X11")]
+    extern "C" {
+        fn gdk_x11_display_get_xdisplay(display: *mut c_void) -> *mut c_void;
+        fn gdk_x11_surface_get_xid(surface: *mut c_void) -> c_ulong;
+        fn XInternAtom(display: *mut c_void, name: *const c_char, only_if_exists: c_int) -> c_ulong;
+        fn XChangeProperty(display: *mut c_void, window: c_ulong, property: c_ulong, ty: c_ulong,
+                           format: c_int, mode: c_int, data: *const u8, nelements: c_int) -> c_int;
+        fn XFlush(display: *mut c_void) -> c_int;
+    }
+    unsafe {
+        let display = gdk_x11_display_get_xdisplay(surface.display().as_ptr() as *mut c_void);
+        let xid = gdk_x11_surface_get_xid(surface.as_ptr() as *mut c_void);
+        if display.is_null() || xid == 0 { return; }
+        let atom = |n: &str| XInternAtom(display, CString::new(n).unwrap().as_ptr(), 0);
+        let (prop, ty, dnd) = (atom("_NET_WM_WINDOW_TYPE"), atom("ATOM"), atom("_NET_WM_WINDOW_TYPE_DND"));
+        XChangeProperty(display, xid, prop, ty, 32, 0, &dnd as *const c_ulong as *const u8, 1);
+        XFlush(display);
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn mark_dnd_window(_surface: &gdk::Surface) {}
+
+
+
+// Ícone do arrasto como paintable composto (equivalente ao gtk_drag_set_icon_surface do
+// Nemo), não widget DragIcon: com widget a janela do ícone nasce sem
+// _NET_WM_WINDOW_TYPE_DND, o Muffin não a esconde da seleção sob o cursor e o painel do
+// Cinnamon nunca é avisado para trazer o app ao foco. Marcar o tipo depois não adianta.
+fn drag_icon_paintable(parts: Vec<(gdk::Paintable, f32, f32, f64, f64)>, w: i32, h: i32, badge: Option<(usize, f64, f64)>) -> Option<gdk::Paintable> {
+    let snapshot = gtk::Snapshot::new();
+    for (pa, x, y, pw, ph) in &parts {
+        snapshot.save();
+        snapshot.translate(&gtk::graphene::Point::new(*x, *y));
+        pa.snapshot(&snapshot, *pw, *ph);
+        snapshot.restore();
+    }
+    if let Some((n, bx, by)) = badge {
+        let cr = snapshot.append_cairo(&gtk::graphene::Rect::new(bx as f32, by as f32, 28.0, 20.0));
+        cr.set_source_rgba(0.21, 0.52, 0.89, 1.0);
+        cr.arc(bx + 14.0, by + 10.0, 10.0, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+        cr.set_source_rgb(1.0, 1.0, 1.0);
+        cr.set_font_size(12.0);
+        let text = n.to_string();
+        if let Ok(ext) = cr.text_extents(&text) {
+            cr.move_to(bx + 14.0 - ext.width() / 2.0, by + 10.0 + ext.height() / 2.0);
+            let _ = cr.show_text(&text);
+        }
+    }
+    snapshot.to_paintable(Some(&gtk::graphene::Size::new(w as f32, h as f32)))
+}
+
 pub fn install_source(cell: &gtk::Box, icon: &FileIcon, sel: &gtk::MultiSelection) {
     let src = gtk::DragSource::builder().actions(gdk::DragAction::COPY | gdk::DragAction::MOVE | gdk::DragAction::LINK).build();
     {
@@ -137,75 +198,68 @@ pub fn install_source(cell: &gtk::Box, icon: &FileIcon, sel: &gtk::MultiSelectio
             let files = selected_files(&sel);
             if files.is_empty() { return None; }
             let list = gdk::FileList::from_array(&files);
-            Some(gdk::ContentProvider::for_value(&list.to_value()))
+            // text/uri-list explícito junto do FileList: é o tipo que o painel do Cinnamon
+            // (e alvos XDND em geral) reconhece para trazer o aplicativo/pasta ao foco ao
+            // passar o arrasto sobre ele; só o FileList não disparava isso.
+            let paths: Vec<PathBuf> = files.iter().filter_map(|f| f.path()).collect();
+            let uris = crate::window::uri_list(&paths);
+            Some(gdk::ContentProvider::new_union(&[
+                gdk::ContentProvider::for_value(&list.to_value()),
+                gdk::ContentProvider::for_bytes("text/uri-list", &glib::Bytes::from(uris.as_bytes())),
+            ]))
         });
     }
     {
         let (c, sel) = (cell.downgrade(), sel.clone());
         src.connect_drag_begin(move |s, drag| {
             note_mods(s.current_event_state());
+            // A janela do ícone de arrasto não pode entrar na seleção do compositor: o
+            // Cinnamon pega o ator sob o cursor para avisar o painel (trazer o app ao foco
+            // ao passar sobre ele), e se pegar o ícone do arrasto, o painel nunca é avisado.
+            if let Some(surface) = drag.drag_surface() {
+                mark_dnd_window(&surface);
+                surface.set_input_region(&gtk::cairo::Region::create());
+                // o GTK pode redefinir a região ao mapear o ícone: reaplica depois
+                glib::idle_add_local_once(move || {
+                    surface.set_input_region(&gtk::cairo::Region::create());
+                });
+            }
             let Some(c) = c.upgrade() else { return };
             let n = sel.selection().size() as usize;
             // na lista a célula é a coluna Nome inteira (larga): a imagem do arrasto vira uma faixa
             // enorme e o selo com a contagem cai longe do cursor. Lá, só os ícones/miniaturas.
             if crate::icon::find_icon(c.upcast_ref()).map_or(false, |i| i.is_list()) {
-                let stack = gtk::Fixed::new();
-                let mut pics = 0;
+                let mut parts = Vec::new();
                 if let Some(view) = view_of(c.upcast_ref()) {
                     let mut icons = Vec::new();
                     collect_icons(&view, &mut icons);
                     let dragged = crate::icon::find_icon(c.upcast_ref()).map(|i| i.pos());
                     icons.sort_by_key(|i| if Some(i.pos()) == dragged { 0 } else { 1 });
                     for icon in icons {
-                        if pics >= 3 { break; }
+                        if parts.len() >= 3 { break; }
                         if !sel.is_selected(icon.pos()) { continue; }
                         let Some(pa) = icon.drag_paintable() else { continue };
-                        let pic = gtk::Picture::for_paintable(&pa);
-                        pic.set_size_request(56, 56);
-                        pic.set_content_fit(gtk::ContentFit::Contain);
-                        stack.put(&pic, (pics * 10) as f64, (pics * 10) as f64);
-                        pics += 1;
+                        let off = (parts.len() * 10) as f32;
+                        parts.push((pa, off, off, 56.0, 56.0));
                     }
                 }
-                stack.set_size_request(76, 76);
-                let overlay = gtk::Overlay::new();
-                overlay.set_size_request(76, 76);
-                overlay.set_child(Some(&stack));
-                if n > 1 {
-                    let badge = gtk::Label::new(Some(&n.to_string()));
-                    badge.add_css_class("gv-drag-badge");
-                    badge.set_halign(gtk::Align::Start);
-                    badge.set_margin_start(44);
-                    badge.set_valign(gtk::Align::Start);
-                    overlay.add_overlay(&badge);
+                if let Some(pa) = drag_icon_paintable(parts, 76, 76, (n > 1).then_some((n, 44.0, 0.0))) {
+                    s.set_icon(Some(&pa), 28, 28);
                 }
-                if let Some(di) = gtk::DragIcon::for_drag(drag).downcast_ref::<gtk::DragIcon>() { di.set_child(Some(&overlay)); }
-                drag.set_hotspot(28, 28);
                 return;
             }
             let snaps = drag_snaps(c.upcast_ref(), &sel);
             let (w, h) = (c.width().max(1), c.height().max(1));
-            let stack = gtk::Fixed::new();
-            let copies = snaps.len();
-            for i in (0..copies).rev() {
+            let mut parts = Vec::new();
+            for i in (0..snaps.len()).rev() {
                 let cell = &snaps[i];
                 let (cw, ch) = (cell.width().max(1), cell.height().max(1));
-                let pic = gtk::Picture::for_paintable(&gtk::WidgetPaintable::new(Some(cell)));
-                pic.set_size_request(cw, ch);
-                pic.set_can_shrink(false);
-                stack.put(&pic, (i * 10) as f64, (i * 10) as f64);
+                let pa: gdk::Paintable = gtk::WidgetPaintable::new(Some(cell)).upcast();
+                parts.push((pa, (i * 10) as f32, (i * 10) as f32, cw as f64, ch as f64));
             }
-            let overlay = gtk::Overlay::new();
-            overlay.set_child(Some(&stack));
-            if n > 1 {
-                let badge = gtk::Label::new(Some(&n.to_string()));
-                badge.add_css_class("gv-drag-badge");
-                badge.set_halign(gtk::Align::End);
-                badge.set_valign(gtk::Align::Start);
-                overlay.add_overlay(&badge);
+            if let Some(pa) = drag_icon_paintable(parts, w + 20, h + 20, (n > 1).then_some((n, (w - 24) as f64, 0.0))) {
+                s.set_icon(Some(&pa), w / 2, h / 3);
             }
-            if let Some(di) = gtk::DragIcon::for_drag(drag).downcast_ref::<gtk::DragIcon>() { di.set_child(Some(&overlay)); }
-            drag.set_hotspot(w / 2, h / 3);
         });
     }
     cell.add_controller(src);

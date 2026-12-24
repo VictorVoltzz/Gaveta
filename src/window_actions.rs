@@ -22,7 +22,7 @@ pub(super) fn menu_state(ui: &Ui) -> crate::menubar::State {
     s.links = ps.iter().filter(|p| p.symlink_metadata().map_or(false, |m| m.file_type().is_symlink())).count();
     s.content_type = ps.first().map(|p| crate::openwith::content_type_of(p));
     s.split = t.group.upgrade().map_or(false, |g| g.panes.borrow().len() > 1);
-    s.clipboard = ui.clip.borrow().is_some();
+    s.clipboard = super::clip_available();
     s.undo_label = ui.undo_stack.borrow().last().map(|op| op.label());
     s.redo_label = ui.redo_stack.borrow().last().map(|op| op.label());
     s.folder = tab_path(&t);
@@ -296,10 +296,14 @@ pub(super) fn register(ui: &Rc<Ui>, win: &gtk::ApplicationWindow, h: Handles) {
             let sel = selected_paths(&t);
             let [dest] = sel.as_slice() else { return };
             if !dest.is_dir() { return; }
-            let Some((srcs, cut)) = u.clip.borrow().clone() else { return };
-            if cut { *u.clip.borrow_mut() = None; crate::icon::set_cut_paths(vec![]); }
-            let on_done: Rc<dyn Fn(Vec<PathBuf>)> = Rc::new(|_| {});
-            transfer_recorded(&u, srcs, dest.clone(), cut, on_done);
+            let dest = dest.clone();
+            let u2 = u.clone();
+            super::with_clip(move |clip| {
+                let Some((srcs, cut)) = clip else { return };
+                if cut { super::clip_consumed(); }
+                let on_done: Rc<dyn Fn(Vec<PathBuf>)> = Rc::new(|_| {});
+                transfer_recorded(&u2, srcs, dest, cut, on_done);
+            });
         }));
     }
     { let u = ui.clone(); add_s("copy-to-dest", Rc::new(move |d| transfer(&u, false, &d))); }

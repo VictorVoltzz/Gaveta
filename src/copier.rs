@@ -41,7 +41,7 @@ pub struct Progress {
     pub downloaded: Mutex<Vec<(String, PathBuf)>>, // download: URI → arquivo criado (para o desfazer)
     pub skipped: AtomicBool,                   // algo foi pulado: ao mover, a origem não é apagada
     pub pending: Mutex<Option<Conflict>>,      // conflito esperando resposta do usuário
-    pub answer: Mutex<Option<(Choice, bool)>>, // resposta + "aplicar a todos"
+    pub answer: Mutex<Option<(Choice, bool, bool)>>, // resposta + "aplicar a todos" + substituir dentro ao mesclar
     pub cv: Condvar,
 }
 
@@ -267,42 +267,59 @@ fn info(m: &fs::Metadata) -> String {
 }
 
 // Espera a resposta da janela de conflito (que roda na thread principal).
-fn ask(p: &Progress, c: Conflict) -> (Choice, bool) {
+fn ask(p: &Progress, c: Conflict) -> (Choice, bool, bool) {
     *p.answer.lock().unwrap() = None;
     *p.pending.lock().unwrap() = Some(c);
     let mut g = p.answer.lock().unwrap();
     loop {
         if let Some(a) = g.take() { return a; }
-        if p.cancel.load(Relaxed) { return (Choice::Cancel, false); }
+        if p.cancel.load(Relaxed) { return (Choice::Cancel, false, false); }
         g = p.cv.wait_timeout(g, Duration::from_millis(200)).unwrap().0;
     }
 }
 
-// Decide o destino de `src` em `dst`. None = pular. Some((destino, mesclar)).
-fn resolve(src: &Path, dst: &Path, p: &Progress, st: &mut Option<Choice>) -> Result<Option<(PathBuf, bool)>, String> {
-    let Ok(dm) = fs::symlink_metadata(dst) else { return Ok(Some((dst.to_path_buf(), false))) };
+// Resposta guardada de "aplicar a todos": escolha + substituir dentro ao mesclar.
+#[derive(Clone, Copy)]
+struct State { choice: Choice, merge_replace: bool }
+
+// Decide o destino de `src` em `dst`. None = pular. Some((destino, mesclar, política)).
+// `policy` é a decisão de uma mesclagem em andamento para o que já existe dentro da pasta:
+// Some(true) substitui os arquivos de dentro, Some(false) mantém os de lá e só adiciona o que
+// falta. Sem política, pergunta — e a resposta da mesclagem vira a política da subárvore, para
+// não perguntar arquivo por arquivo nem substituir em silêncio.
+fn resolve(src: &Path, dst: &Path, p: &Progress, st: &mut Option<State>, policy: Option<bool>)
+    -> Result<Option<(PathBuf, bool, Option<bool>)>, String> {
+    let Ok(dm) = fs::symlink_metadata(dst) else { return Ok(Some((dst.to_path_buf(), false, policy))) };
     let sm = fs::symlink_metadata(src).map_err(err(src))?;
     let both_dirs = sm.is_dir() && dm.is_dir();
     let can_replace = both_dirs || (!sm.is_dir() && !dm.is_dir());
-    let choice = match *st {
-        Some(c) if c != Choice::Replace || can_replace => c,
+    if let Some(replace_inside) = policy {
+        if both_dirs { return Ok(Some((dst.to_path_buf(), true, policy))); }
+        if replace_inside && can_replace {
+            fs::remove_file(dst).map_err(err(dst))?;
+            return Ok(Some((dst.to_path_buf(), false, policy)));
+        }
+        return Ok(None); // manter o que já está no destino
+    }
+    let (choice, merge_replace) = match *st {
+        Some(s) if s.choice != Choice::Replace || can_replace => (s.choice, s.merge_replace),
         _ => {
             let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let (c, all) = ask(p, Conflict { name, both_dirs, can_replace, src_info: info(&sm), dst_info: info(&dm) });
-            if all { *st = Some(c); }
-            c
+            let (c, all, mr) = ask(p, Conflict { name, both_dirs, can_replace, src_info: info(&sm), dst_info: info(&dm) });
+            if all { *st = Some(State { choice: c, merge_replace: mr }); }
+            (c, mr)
         }
     };
     match choice {
         Choice::Cancel => { p.cancel.store(true, Relaxed); Err(crate::i18n::tr("cancelled")) }
         Choice::Skip => Ok(None),
-        Choice::KeepBoth => Ok(Some((unique(dst), false))),
-        Choice::Replace if both_dirs => Ok(Some((dst.to_path_buf(), true))),
-        Choice::Replace => { fs::remove_file(dst).map_err(err(dst))?; Ok(Some((dst.to_path_buf(), false))) }
+        Choice::KeepBoth => Ok(Some((unique(dst), false, None))),
+        Choice::Replace if both_dirs => Ok(Some((dst.to_path_buf(), true, Some(merge_replace)))),
+        Choice::Replace => { fs::remove_file(dst).map_err(err(dst))?; Ok(Some((dst.to_path_buf(), false, None))) }
     }
 }
 
-fn copy_tree(src: &Path, dst: &Path, p: &Progress, st: &mut Option<Choice>, merge: bool, honest: bool) -> Result<(), String> {
+fn copy_tree(src: &Path, dst: &Path, p: &Progress, st: &mut Option<State>, merge: bool, policy: Option<bool>, honest: bool) -> Result<(), String> {
     if p.cancel.load(Relaxed) { return Ok(()); }
     let meta = fs::symlink_metadata(src).map_err(err(src))?;
     let ft = meta.file_type();
@@ -315,9 +332,9 @@ fn copy_tree(src: &Path, dst: &Path, p: &Progress, st: &mut Option<Choice>, merg
         for e in fs::read_dir(src).map_err(err(src))? {
             let e = e.map_err(err(src))?;
             let (child, target) = (e.path(), dst.join(e.file_name()));
-            match resolve(&child, &target, p, st)? {
+            match resolve(&child, &target, p, st, policy)? {
                 None => { p.skipped.store(true, Relaxed); p.confirmed.fetch_add(size_of(&child), Relaxed); }
-                Some((t, m)) => copy_tree(&child, &t, p, st, m, honest)?,
+                Some((t, m, pol)) => copy_tree(&child, &t, p, st, m, pol, honest)?,
             }
         }
         let _ = fs::set_permissions(dst, meta.permissions());
@@ -330,7 +347,7 @@ fn copy_tree(src: &Path, dst: &Path, p: &Progress, st: &mut Option<Choice>, merg
 fn run(srcs: &[PathBuf], dest: &Path, mv: bool, p: &Progress) -> Result<(), String> {
     p.total.store(srcs.iter().map(|s| size_of(s)).sum(), Relaxed);
     let honest = needs_sync(dest);
-    let mut st: Option<Choice> = None;
+    let mut st: Option<State> = None;
     // num mover para removível/rede, a origem só é apagada no fim, depois do syncfs que confirma os
     // arquivos pequenos: apagar antes era justamente o risco que a sincronização honesta evita
     let mut pending_delete: Vec<PathBuf> = Vec::new();
@@ -340,13 +357,13 @@ fn run(srcs: &[PathBuf], dest: &Path, mv: bool, p: &Progress) -> Result<(), Stri
         let name = s.file_name().ok_or_else(|| crate::i18n::trf("no_name", &[("path", &s.display().to_string())]))?;
         let wanted = dest.join(name);
         let sz = size_of(s);
-        let (target, merge) = if wanted == *s {
+        let (target, merge, policy) = if wanted == *s {
             if mv { p.confirmed.fetch_add(sz, Relaxed); continue; } // mover para onde já está
-            (unique(&wanted), false)                                // copiar na mesma pasta: "nome (cópia 1)"
+            (unique(&wanted), false, None)                          // copiar na mesma pasta: "nome (cópia 1)"
         } else if wanted.starts_with(s) {
             return Err(crate::i18n::trf("copy_into_self", &[("path", &s.display().to_string())]));
         } else {
-            match resolve(s, &wanted, p, &mut st)? {
+            match resolve(s, &wanted, p, &mut st, None)? {
                 Some(t) => t,
                 None => { p.skipped.store(true, Relaxed); p.confirmed.fetch_add(sz, Relaxed); continue; }
             }
@@ -358,7 +375,7 @@ fn run(srcs: &[PathBuf], dest: &Path, mv: bool, p: &Progress) -> Result<(), Stri
                 Err(e) => return Err(crate::i18n::trf("path_error", &[("path", &s.display().to_string()), ("error", &e.to_string())])),
             }
         }
-        copy_tree(s, &target, p, &mut st, merge, honest)?;
+        copy_tree(s, &target, p, &mut st, merge, policy, honest)?;
         if !p.cancel.load(Relaxed) { p.created.lock().unwrap().push(target.clone()); }
         // só apaga a origem se tudo foi copiado (nada pulado) e confirmado
         if mv && !p.cancel.load(Relaxed) && !p.skipped.load(Relaxed) {
@@ -506,6 +523,7 @@ fn conflict_dialog(parent: &gtk::Window, c: Conflict, p: Arc<Progress>) {
     title.add_css_class("heading");
     let detail = gtk::Label::builder().label(crate::i18n::trf("conflict_detail", &[("src", &c.src_info), ("dst", &c.dst_info)])).xalign(0.0).build();
     detail.add_css_class("dim-label");
+    let merge_replace = gtk::CheckButton::with_label(&crate::i18n::tr("merge_replace_inside"));
     let all = gtk::CheckButton::with_label(&crate::i18n::tr("apply_to_all"));
     let row = gtk::Box::builder().spacing(8).build();
     all.set_hexpand(true);
@@ -513,9 +531,9 @@ fn conflict_dialog(parent: &gtk::Window, c: Conflict, p: Arc<Progress>) {
     row.append(&all);
     let mk = |label: &str, choice: Choice| {
         let b = gtk::Button::with_label(label);
-        let (p, w, all) = (p.clone(), win.clone(), all.clone());
+        let (p, w, all, mr) = (p.clone(), win.clone(), all.clone(), merge_replace.clone());
         b.connect_clicked(move |_| {
-            *p.answer.lock().unwrap() = Some((choice, all.is_active()));
+            *p.answer.lock().unwrap() = Some((choice, all.is_active(), mr.is_active()));
             p.cv.notify_all();
             w.close();
         });
@@ -529,7 +547,9 @@ fn conflict_dialog(parent: &gtk::Window, c: Conflict, p: Arc<Progress>) {
         r.add_css_class("suggested-action");
         row.append(&r);
     }
-    for w in [title.upcast_ref::<gtk::Widget>(), detail.upcast_ref(), row.upcast_ref()] { root.append(w); }
+    root.append(&title); root.append(&detail);
+    if c.both_dirs { root.append(&merge_replace); }
+    root.append(&row);
     win.set_child(Some(&root));
     win.present();
 }

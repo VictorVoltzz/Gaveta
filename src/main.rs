@@ -41,7 +41,7 @@ mod sidebar;
 mod textstyle;
 mod sidetree;
 mod view;
-mod window;
+pub(crate) mod window;
 
 use gtk::{gio, glib, prelude::*};
 use std::path::PathBuf;
