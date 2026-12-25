@@ -367,3 +367,327 @@ pub fn generate_external(path: &Path, mime: &str, size: i32, mtime: i64) -> Opti
         None => { mark_failed(path); None }
     }
 }
+
+// ---------- fontes, AppImage e .exe ----------
+
+pub fn font_ext(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).map_or(false, |e| {
+        matches!(e.to_lowercase().as_str(), "ttf" | "otf" | "ttc" | "otc" | "woff" | "woff2" | "pfb" | "pfa" | "bdf" | "pcf" | "snf")
+    })
+}
+
+pub fn appimage_ext(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).map_or(false, |e| e.eq_ignore_ascii_case("appimage"))
+}
+
+pub fn exe_ext(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).map_or(false, |e| e.eq_ignore_ascii_case("exe"))
+}
+
+pub fn ico_ext(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).map_or(false, |e| e.eq_ignore_ascii_case("ico"))
+}
+
+pub fn special_ext(path: &Path) -> bool { font_ext(path) || appimage_ext(path) || exe_ext(path) || ico_ext(path) }
+
+// Miniatura de fonte/AppImage/.exe, com o mesmo cache freedesktop das imagens.
+pub fn decode_special(path: &Path, size: i32, mtime: i64) -> Option<Pixbuf> {
+    if let Some(pb) = cached(path, size, mtime) { return Some(pb); }
+    if recently_failed(path, mtime) { return None; }
+    let pb = if font_ext(path) { font_preview(path, size) }
+        else if appimage_ext(path) { appimage_icon(path, size) }
+        else if exe_ext(path) { exe_icon(path, size) }
+        else if ico_ext(path) { fs::read(path).ok().and_then(|d| ico_pixbuf(&d, size)) }
+        else { None };
+    match pb {
+        Some(pb) => { let pb = fit(pb, size); store(path, &pb, size, mtime); Some(pb) }
+        None => { mark_failed(path); None }
+    }
+}
+
+// Família da fonte pelo fontconfig (FFI mínima; sem depender de fc-scan instalado).
+fn font_family(path: &Path) -> Option<String> {
+    use std::ffi::{c_char, c_void, CString};
+    #[link(name = "fontconfig")]
+    extern "C" {
+        fn FcInitLoadConfigAndFonts() -> *mut c_void;
+        fn FcConfigAppFontAddFile(config: *mut c_void, file: *const c_char) -> i32;
+        fn FcConfigGetFonts(config: *mut c_void, set: i32) -> *mut c_void;
+        fn FcPatternGetString(pattern: *mut c_void, object: *const c_char, n: i32, value: *mut *mut c_char) -> i32;
+    }
+    let cpath = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+    unsafe {
+        let config = FcInitLoadConfigAndFonts();
+        if config.is_null() || FcConfigAppFontAddFile(config, cpath.as_ptr()) == 0 { return None; }
+        // FcSetApplication = 1: só as fontes adicionadas por FcConfigAppFontAddFile
+        let set = FcConfigGetFonts(config, 1);
+        if set.is_null() { return None; }
+        let nfont = *(set as *const i32).add(0);
+        let fonts = *(set as *const *mut *mut c_void).add(1);
+        if nfont <= 0 || fonts.is_null() { return None; }
+        let pattern = *fonts;
+        let mut value: *mut c_char = std::ptr::null_mut();
+        let family = CString::new("family").ok()?;
+        let ok = FcPatternGetString(pattern, family.as_ptr(), 0, &mut value);
+        if ok == 0 && !value.is_null() {
+            std::ffi::CStr::from_ptr(value).to_str().ok().map(|s| s.to_string())
+        } else { None }
+    }
+}
+
+
+// pangocairo via FFI (a crate gtk4 não reexporta pangocairo; evita dependência nova)
+fn pango_cairo_layout(cr: &gtk::cairo::Context) -> Option<gtk::pango::Layout> {
+    use glib::translate::*;
+    #[link(name = "pangocairo-1.0")]
+    extern "C" { fn pango_cairo_create_layout(cr: *mut std::ffi::c_void) -> *mut gtk::pango::ffi::PangoLayout; }
+    unsafe {
+        let ptr = pango_cairo_create_layout(cr.to_raw_none() as *mut std::ffi::c_void);
+        if ptr.is_null() { None } else { Some(gtk::pango::Layout::from_glib_full(ptr)) }
+    }
+}
+
+fn pango_cairo_show(cr: &gtk::cairo::Context, layout: &gtk::pango::Layout) {
+    use glib::translate::*;
+    #[link(name = "pangocairo-1.0")]
+    extern "C" { fn pango_cairo_show_layout(cr: *mut std::ffi::c_void, layout: *mut gtk::pango::ffi::PangoLayout); }
+    unsafe { pango_cairo_show_layout(cr.to_raw_none() as *mut std::ffi::c_void, layout.to_glib_none().0); }
+}
+
+// Prévia da fonte: "Aa" grande + linha menor, desenhados com a própria fonte via pangocairo.
+fn font_preview(path: &Path, size: i32) -> Option<Pixbuf> {
+    use gtk::{cairo, pango};
+    let family = font_family(path)?;
+    let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, size, size).ok()?;
+    {
+        let cr = cairo::Context::new(&surface).ok()?;
+        cr.set_source_rgb(1.0, 1.0, 1.0);
+        cr.paint().ok()?;
+        cr.set_source_rgb(0.12, 0.12, 0.14);
+        let layout = pango_cairo_layout(&cr)?;
+        let mut desc = pango::FontDescription::new();
+        desc.set_family(&family);
+        desc.set_size((size as f64 * 0.44 * pango::SCALE as f64) as i32);
+        layout.set_font_description(Some(&desc));
+        layout.set_text("Aa");
+        let (w, h) = layout.pixel_size();
+        cr.move_to((size - w) as f64 / 2.0, size as f64 * 0.08);
+        pango_cairo_show(&cr, &layout);
+        let mut desc2 = pango::FontDescription::new();
+        desc2.set_family(&family);
+        desc2.set_size((size as f64 * 0.16 * pango::SCALE as f64) as i32);
+        layout.set_font_description(Some(&desc2));
+        layout.set_text("Ag 123");
+        let (w2, _) = layout.pixel_size();
+        cr.move_to((size - w2) as f64 / 2.0, size as f64 * 0.08 + h as f64);
+        pango_cairo_show(&cr, &layout);
+    }
+    surface_to_pixbuf(&mut surface)
+}
+
+fn surface_to_pixbuf(surface: &mut gtk::cairo::ImageSurface) -> Option<Pixbuf> {
+    let (w, h, stride) = (surface.width(), surface.height(), surface.stride());
+    let data = surface.data().ok()?;
+    // cairo ARGB32 em little-endian é BGRA em memória; Pixbuf quer RGBA.
+    let mut rgba = vec![0u8; (stride * h) as usize];
+    for i in 0..(w * h) as usize {
+        let s = (i / w as usize) * stride as usize + (i % w as usize) * 4;
+        rgba[s] = data[s + 2];
+        rgba[s + 1] = data[s + 1];
+        rgba[s + 2] = data[s];
+        rgba[s + 3] = data[s + 3];
+    }
+    Some(Pixbuf::from_bytes(&glib::Bytes::from(&rgba), gtk::gdk_pixbuf::Colorspace::Rgb, true, 8, w, h, stride))
+}
+
+// Ícone do AppImage: extrai .DirIcon (ou o Icon= do .desktop interno) com 7z/7zz.
+// Sem 7z instalado não há miniatura (o AppImage já embute o 7zz só no pacote do Gaveta).
+fn appimage_icon(path: &Path, size: i32) -> Option<Pixbuf> {
+    let seven = ["7zz", "7z"].into_iter().find(|b| which_bin(b))?;
+    let list = Command::new(seven).args(["l", "-slt"]).arg(path).output().ok()?;
+    if !list.status.success() { return None; }
+    let text = String::from_utf8_lossy(&list.stdout);
+    let names: Vec<String> = text.lines().filter_map(|l| l.strip_prefix("Path = ")).map(|s| s.trim().to_string()).collect();
+    let mut candidates: Vec<String> = names.iter().filter(|n| n.ends_with(".DirIcon")).cloned().collect();
+    // .desktop interno aponta o ícone pelo nome
+    if let Some(desk) = names.iter().find(|n| n.ends_with(".desktop") && !n.contains('/')) {
+        if let Some(bytes) = seven_extract(seven, path, desk) {
+            if let Some(icon) = String::from_utf8_lossy(&bytes).lines()
+                .find_map(|l| l.strip_prefix("Icon=").map(|s| s.trim().to_string())) {
+                for ext in ["png", "svg", "ico", "xpm"] {
+                    let want = format!("{icon}.{ext}");
+                    if let Some(n) = names.iter().find(|n| n.ends_with(&want)) { candidates.push(n.clone()); }
+                }
+                if names.contains(&icon) { candidates.push(icon); }
+            }
+        }
+    }
+    candidates.extend(names.iter().filter(|n| {
+        let l = n.to_lowercase();
+        (l.ends_with(".png") || l.ends_with(".svg")) && !l.contains('/')
+    }).cloned());
+    for name in candidates {
+        if let Some(bytes) = seven_extract(seven, path, &name) {
+            if let Some(pb) = pixbuf_from_bytes(&bytes, size) { return Some(pb); }
+        }
+    }
+    None
+}
+
+fn seven_extract(seven: &str, archive: &Path, name: &str) -> Option<Vec<u8>> {
+    let out = Command::new(seven).args(["e", "-so", "-y"]).arg(archive).arg(name)
+        .stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
+}
+
+fn pixbuf_from_bytes(bytes: &[u8], size: i32) -> Option<Pixbuf> {
+    use gtk::gdk_pixbuf::PixbufLoader;
+    let loader = PixbufLoader::new();
+    loader.set_size(size, size);
+    loader.write(bytes).ok()?;
+    loader.close().ok()?;
+    loader.pixbuf()
+}
+
+// Ícone embutido de .exe: parser PE mínimo da seção .rsrc (RT_GROUP_ICON + RT_ICON),
+// montando um .ico em memória para o PixbufLoader. Sem wrestool/icotool externos.
+fn exe_icon(path: &Path, size: i32) -> Option<Pixbuf> {
+    let data = fs::read(path).ok()?;
+    let ico = pe_icon_ico(&data)?;
+    pixbuf_from_bytes(&ico, size)
+}
+
+fn u16le(d: &[u8], o: usize) -> Option<u16> { d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]])) }
+fn u32le(d: &[u8], o: usize) -> Option<u32> { d.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) }
+
+// (rva, tamanho, offset no arquivo) das seções do PE
+fn pe_sections(d: &[u8]) -> Option<Vec<(u32, u32, u32)>> {
+    if d.get(0..2)? != b"MZ" { return None; }
+    let pe = u32le(d, 0x3c)? as usize;
+    if d.get(pe..pe + 4)? != b"PE\0\0" { return None; }
+    let n = u16le(d, pe + 6)? as usize;
+    let opt_size = u16le(d, pe + 20)? as usize;
+    let table = pe + 24 + opt_size;
+    let mut out = vec![];
+    for i in 0..n {
+        let o = table + i * 40;
+        out.push((u32le(d, o + 12)?, u32le(d, o + 16)?, u32le(d, o + 20)?));
+    }
+    Some(out)
+}
+
+fn rva_to_off(sections: &[(u32, u32, u32)], rva: u32) -> Option<usize> {
+    sections.iter().find(|(va, sz, _)| rva >= *va && rva < va + sz)
+        .map(|(va, _, raw)| (raw + (rva - va)) as usize)
+}
+
+// Entradas de um diretório de recursos: (id, offset do alvo relativo à base, é diretório)
+fn rsrc_entries(d: &[u8], base: usize, dir_off: usize) -> Vec<(u32, usize, bool)> {
+    let mut out = vec![];
+    let Some(named) = u16le(d, base + dir_off + 12) else { return out };
+    let Some(ids) = u16le(d, base + dir_off + 14) else { return out };
+    for i in 0..(named + ids) as usize {
+        let o = base + dir_off + 16 + i * 8;
+        let (Some(name), Some(target)) = (u32le(d, o), u32le(d, o + 4)) else { continue };
+        out.push((name & 0x7fff_ffff, (target & 0x7fff_ffff) as usize, target & 0x8000_0000 != 0));
+    }
+    out
+}
+
+fn pe_icon_ico(d: &[u8]) -> Option<Vec<u8>> {
+    let sections = pe_sections(d)?;
+    // diretório de dados nº 2 = recursos; fica no cabeçalho opcional (PE32: +96, PE32+: +112)
+    let pe = u32le(d, 0x3c)? as usize;
+    let magic = u16le(d, pe + 24)?;
+    let dd = pe + 24 + if magic == 0x20b { 112 } else { 96 };
+    let rsrc_rva = u32le(d, dd + 2 * 8)?;
+    if rsrc_rva == 0 { return None; }
+    let base = rva_to_off(&sections, rsrc_rva)?;
+    // nível 1: tipo (3 = RT_ICON, 14 = RT_GROUP_ICON); nível 2: id; nível 3: idioma -> data entry
+    let collect = |want: u32| -> Vec<Vec<u8>> {
+        let mut blobs = vec![];
+        for (ty, off, is_dir) in rsrc_entries(d, base, 0) {
+            if ty != want || !is_dir { continue; }
+            for (_, off2, is_dir2) in rsrc_entries(d, base, off) {
+                if !is_dir2 { continue; }
+                for (_, off3, _) in rsrc_entries(d, base, off2) {
+                    let de = base + off3;
+                    if let (Some(rva), Some(sz)) = (u32le(d, de), u32le(d, de + 4)) {
+                        if let Some(o) = rva_to_off(&sections, rva) {
+                            if let Some(b) = d.get(o..o + sz as usize) { blobs.push(b.to_vec()); }
+                        }
+                    }
+                }
+            }
+        }
+        blobs
+    };
+    let icons = collect(3);
+    if icons.is_empty() { return None; }
+    // grupo aponta os ids; sem grupo, usa a maior imagem solta como .ico de uma entrada
+    let groups = collect(14);
+    if let Some(g) = groups.first() {
+        // GRPICONDIR: reservado(2) tipo(2) contagem(2), depois entradas de 14 bytes com id no fim
+        let count = u16le(g, 4)? as usize;
+        let mut ico = Vec::new();
+        ico.extend_from_slice(&g[0..6]);
+        let mut payload = Vec::new();
+        let mut written = 0u16;
+        for i in 0..count {
+            let e = 6 + i * 14;
+            let id = u16le(g, e + 12)? as usize;
+            // RT_ICON na ordem dos ids do grupo nem sempre casa; usa a imagem de mesmo índice se existir
+            let img = icons.get(i).or_else(|| icons.get(id.saturating_sub(1)))?;
+            ico.extend_from_slice(&g[e..e + 12]);
+            ico.extend_from_slice(&(img.len() as u32).to_le_bytes());
+            ico.extend_from_slice(&((6 + count * 16 + payload.len()) as u32).to_le_bytes());
+            payload.extend_from_slice(img);
+            written += 1;
+        }
+        if written == 0 { return None; }
+        ico.extend_from_slice(&payload);
+        return Some(ico);
+    }
+    let img = icons.iter().max_by_key(|b| b.len())?;
+    let mut ico = vec![0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 32, 0];
+    ico.extend_from_slice(&(img.len() as u32).to_le_bytes());
+    ico.extend_from_slice(&22u32.to_le_bytes());
+    ico.extend_from_slice(img);
+    Some(ico)
+}
+
+
+// .ico: o gdk-pixbuf recusa entradas PNG comprimidas; extrai a maior entrada e decodifica direto.
+fn ico_pixbuf(d: &[u8], size: i32) -> Option<Pixbuf> {
+    if u16le(d, 0)? != 0 || u16le(d, 2)? != 1 { return None; }
+    let count = u16le(d, 4)? as usize;
+    let mut best: Option<&[u8]> = None;
+    for i in 0..count {
+        let e = 6 + i * 16;
+        let len = u32le(d, e + 8)? as usize;
+        let off = u32le(d, e + 12)? as usize;
+        if let Some(b) = d.get(off..off + len) {
+            if best.map_or(true, |b0| b.len() > b0.len()) { best = Some(b); }
+        }
+    }
+    let img = best?;
+    if img.starts_with(b"\x89PNG") { return pixbuf_from_bytes(img, size); }
+    // entrada BMP/DIB: monta um .ico de uma entrada e tenta o loader
+    pixbuf_from_bytes(d, size)
+}
+
+#[cfg(test)]
+mod special_tests {
+    use super::*;
+    #[test]
+    fn extensoes() {
+        assert!(font_ext(Path::new("a.TTF")) && font_ext(Path::new("a.woff2")));
+        assert!(appimage_ext(Path::new("a.AppImage")) && exe_ext(Path::new("a.EXE")));
+        assert!(!special_ext(Path::new("a.png")));
+    }
+    #[test]
+    fn pe_sem_icone() {
+        assert!(pe_icon_ico(b"MZ").is_none());
+        assert!(pe_icon_ico(b"hello world, not a pe file at all......").is_none());
+    }
+}

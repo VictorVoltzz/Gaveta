@@ -60,12 +60,14 @@ fn scan(dir: std::path::PathBuf, max: usize, live: &AtomicU64, ticket: u64) -> V
     for e in rd.flatten().take(300) {
         if live.load(Relaxed) != ticket { return vec![]; }
         let p = e.path();
-        let is_img = p.extension().and_then(|x| x.to_str()).map_or(false, |x| {
-            matches!(x.to_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif")
-        });
-        if !is_img { continue; }
+        if !image_ext(&p) && !crate::thumbnailer::special_ext(&p) { continue; }
         let mtime = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
-        if let Some(pb) = crate::thumbnailer::decode_native(&p, 128, mtime) {
+        let pb = if crate::thumbnailer::special_ext(&p) {
+            crate::thumbnailer::decode_special(&p, 128, mtime)
+        } else {
+            crate::thumbnailer::decode_native(&p, 128, mtime)
+        };
+        if let Some(pb) = pb {
             out.push(raw_of(&pb));
             if out.len() == max { break; }
         }
@@ -124,7 +126,7 @@ fn image_ext(path: &std::path::Path) -> bool {
 fn thumb_retryable(is_dir: bool, mime: &Option<String>, path: &std::path::Path) -> bool {
     if is_dir { return true; }
     let m = mime.as_deref().unwrap_or("");
-    m.starts_with("image/") || image_ext(path) || (!m.is_empty() && crate::thumbnailer::has_external(m))
+    m.starts_with("image/") || image_ext(path) || crate::thumbnailer::special_ext(path) || (!m.is_empty() && crate::thumbnailer::has_external(m))
 }
 
 // (tamanho, mtime em segundos) para perceber o arquivo/pasta mudando por fora
@@ -141,6 +143,9 @@ fn decode_stage(path: std::path::PathBuf, is_dir: bool, mime: Option<String>, mt
     let m = mime.as_deref().unwrap_or("");
     // pela extensão também: arquivo que outro programa ainda está escrevendo pode nascer com mime
     // genérico (vazio/octet-stream) e só depois virar imagem de verdade
+    if crate::thumbnailer::special_ext(&path) {
+        return Stage::Done(crate::thumbnailer::decode_special(&path, 256, mtime).iter().map(raw_of).collect());
+    }
     if m.starts_with("image/") || image_ext(&path) {
         // o limite de tamanho vale só para decodificar imagem; cache e vídeos (que o ffmpeg só "pula" no arquivo) não contam
         let max = MAX_THUMB_BYTES.load(Relaxed);
