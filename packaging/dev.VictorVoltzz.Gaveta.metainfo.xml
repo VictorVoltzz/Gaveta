@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.VictorVoltzz.Gaveta</id>
+  <name>Gaveta</name>
+  <summary>GTK4 file manager that follows your theme</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <description>
+    <p>
+      Gaveta is a GTK4 file manager written in Rust, without libadwaita, so it
+      follows your GTK theme instead of imposing its own look. It feels at
+      home on Cinnamon, Xfce and KDE, as long as your theme ships a proper
+      GTK4 version.
+    </p>
+    <p>
+      Tabs and split view, grid, list and compact modes, type-to-filter plus
+      advanced search, undo and redo for file operations, bulk rename, fast
+      local copies with honest sync progress for removable and network
+      destinations, a network place, freedesktop thumbnails with a folder
+      mosaic, Nemo-compatible bookmarks and actions, and its own plugin
+      system.
+    </p>
+  </description>
+  <launchable type="desktop-id">dev.VictorVoltzz.Gaveta.desktop</launchable>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/VictorVoltzz/Gaveta/main/docs/screenshots/theme-1.png</image>
+      <caption>Gaveta with a neon GTK theme</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/VictorVoltzz/Gaveta/main/docs/screenshots/theme-2.png</image>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/VictorVoltzz/Gaveta/main/docs/screenshots/theme-3.png</image>
+    </screenshot>
+  </screenshots>
+  <url type="homepage">https://github.com/VictorVoltzz/Gaveta</url>
+  <url type="bugtracker">https://github.com/VictorVoltzz/Gaveta/issues</url>
+  <developer id="dev.VictorVoltzz">
+    <name>VictorVoltzz</name>
+  </developer>
+  <categories>
+    <category>System</category>
+    <category>FileTools</category>
+    <category>FileManager</category>
+  </categories>
+  <keywords>
+    <keyword>files</keyword>
+    <keyword>file manager</keyword>
+    <keyword>gtk4</keyword>
+    <keyword>cinnamon</keyword>
+    <keyword>xfce</keyword>
+    <keyword>kde</keyword>
+  </keywords>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="1.1.4" date="2026-12-25">
+      <description>
+        <p>Font previews drawn with the font itself, and thumbnails for AppImage, .exe and .ico files, including in the folder mosaic.</p>
+      </description>
+    </release>
+  </releases>
+</component>

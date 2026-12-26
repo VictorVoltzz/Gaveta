@@ -175,6 +175,9 @@ pub fn cached(path: &Path, size: i32, mtime: i64) -> Option<Pixbuf> {
     let (_, hash) = hash_of(path);
     let png = cache_base_dir().join(flavor_name(size)).join(format!("{hash}.png"));
     let pb = Pixbuf::from_file(&png).ok()?;
+    // Prévias de fonte da 1.1.4 podiam sair com fonte substituta (ver font_preview);
+    // só aceita cache de fonte gravado já com a marca da geração corrigida.
+    if font_ext(path) && pb.option("tEXt::Gaveta::FontPreview").as_deref() != Some("2") { return None; }
     match pb.option("tEXt::Thumb::MTime").and_then(|m| m.parse::<i64>().ok()) {
         Some(m) => (mtime == 0 || m == mtime).then_some(pb),
         None => (mtime == 0 || mtime_secs(&png) >= mtime).then_some(pb), // PNG de outro programa sem a marca
@@ -189,7 +192,9 @@ pub fn store(path: &Path, pb: &Pixbuf, size: i32, mtime: i64) {
     let tmp = dir.join(format!(".{hash}.tmp-{}-{}.png", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()));
     let mt = mtime.to_string();
     // compressão 1: o PNG é só cache, gravar rápido importa mais que economizar bytes
-    let ok = pb.savev(&tmp, "png", &[("tEXt::Thumb::URI", uri.as_str()), ("tEXt::Thumb::MTime", mt.as_str()), ("compression", "1")]).is_ok();
+    let mut opts: Vec<(&str, &str)> = vec![("tEXt::Thumb::URI", uri.as_str()), ("tEXt::Thumb::MTime", mt.as_str()), ("compression", "1")];
+    if font_ext(path) { opts.push(("tEXt::Gaveta::FontPreview", "2")); }
+    let ok = pb.savev(&tmp, "png", &opts).is_ok();
     if !(ok && fs::rename(&tmp, &out).is_ok()) { let _ = fs::remove_file(&tmp); }
 }
 
@@ -277,13 +282,15 @@ fn fail_marker(path: &Path) -> PathBuf {
 
 pub fn recently_failed(path: &Path, mtime: i64) -> bool {
     let m = fail_marker(path);
-    m.exists() && mtime_secs(&m) >= mtime
+    // Marcadores antigos (vazios) são ignorados uma vez: falha de thumbnailer externo
+    // anterior à geração própria de fontes/AppImage/exe não pode bloquear a nova.
+    mtime_secs(&m) >= mtime && fs::read(&m).map_or(false, |c| c == b"gaveta2")
 }
 
 fn mark_failed(path: &Path) {
     let m = fail_marker(path);
     if let Some(d) = m.parent() { let _ = fs::create_dir_all(d); }
-    let _ = fs::write(m, b"");
+    let _ = fs::write(m, b"gaveta2");
 }
 
 // ---------- thumbnailer externo ----------
@@ -405,48 +412,7 @@ pub fn decode_special(path: &Path, size: i32, mtime: i64) -> Option<Pixbuf> {
     }
 }
 
-// Família da fonte pelo fontconfig (FFI mínima; sem depender de fc-scan instalado).
-fn font_family(path: &Path) -> Option<String> {
-    use std::ffi::{c_char, c_void, CString};
-    #[link(name = "fontconfig")]
-    extern "C" {
-        fn FcInitLoadConfigAndFonts() -> *mut c_void;
-        fn FcConfigAppFontAddFile(config: *mut c_void, file: *const c_char) -> i32;
-        fn FcConfigGetFonts(config: *mut c_void, set: i32) -> *mut c_void;
-        fn FcPatternGetString(pattern: *mut c_void, object: *const c_char, n: i32, value: *mut *mut c_char) -> i32;
-    }
-    let cpath = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
-    unsafe {
-        let config = FcInitLoadConfigAndFonts();
-        if config.is_null() || FcConfigAppFontAddFile(config, cpath.as_ptr()) == 0 { return None; }
-        // FcSetApplication = 1: só as fontes adicionadas por FcConfigAppFontAddFile
-        let set = FcConfigGetFonts(config, 1);
-        if set.is_null() { return None; }
-        let nfont = *(set as *const i32).add(0);
-        let fonts = *(set as *const *mut *mut c_void).add(1);
-        if nfont <= 0 || fonts.is_null() { return None; }
-        let pattern = *fonts;
-        let mut value: *mut c_char = std::ptr::null_mut();
-        let family = CString::new("family").ok()?;
-        let ok = FcPatternGetString(pattern, family.as_ptr(), 0, &mut value);
-        if ok == 0 && !value.is_null() {
-            std::ffi::CStr::from_ptr(value).to_str().ok().map(|s| s.to_string())
-        } else { None }
-    }
-}
-
-
 // pangocairo via FFI (a crate gtk4 não reexporta pangocairo; evita dependência nova)
-fn pango_cairo_layout(cr: &gtk::cairo::Context) -> Option<gtk::pango::Layout> {
-    use glib::translate::*;
-    #[link(name = "pangocairo-1.0")]
-    extern "C" { fn pango_cairo_create_layout(cr: *mut std::ffi::c_void) -> *mut gtk::pango::ffi::PangoLayout; }
-    unsafe {
-        let ptr = pango_cairo_create_layout(cr.to_raw_none() as *mut std::ffi::c_void);
-        if ptr.is_null() { None } else { Some(gtk::pango::Layout::from_glib_full(ptr)) }
-    }
-}
-
 fn pango_cairo_show(cr: &gtk::cairo::Context, layout: &gtk::pango::Layout) {
     use glib::translate::*;
     #[link(name = "pangocairo-1.0")]
@@ -454,17 +420,73 @@ fn pango_cairo_show(cr: &gtk::cairo::Context, layout: &gtk::pango::Layout) {
     unsafe { pango_cairo_show_layout(cr.to_raw_none() as *mut std::ffi::c_void, layout.to_glib_none().0); }
 }
 
-// Prévia da fonte: "Aa" grande + linha menor, desenhados com a própria fonte via pangocairo.
+// Prévia da fonte: "Aa" grande + linha menor, desenhados com a própria fonte.
+//
+// O arquivo precisa entrar num FcConfig e o layout tem que nascer de um fontmap
+// que usa ESSE config: FcInitLoadConfigAndFonts cria um config novo que não vira
+// o atual, então um layout comum (fontmap padrão) não enxerga fonte não instalada
+// e o Pango substitui por uma padrão qualquer — era o defeito da 1.1.4, em que
+// toda fonte baixada gerava a mesma prévia em sans. Família e renderização saem
+// do mesmo config aqui, e config/fontmap são destruídos ao fim (antes vazavam).
 fn font_preview(path: &Path, size: i32) -> Option<Pixbuf> {
     use gtk::{cairo, pango};
-    let family = font_family(path)?;
+    use glib::translate::*;
+    use std::ffi::{c_char, c_void, CString};
+    #[link(name = "fontconfig")]
+    extern "C" {
+        fn FcInitLoadConfigAndFonts() -> *mut c_void;
+        fn FcConfigAppFontAddFile(config: *mut c_void, file: *const c_char) -> i32;
+        fn FcConfigGetFonts(config: *mut c_void, set: i32) -> *mut c_void;
+        fn FcPatternGetString(pattern: *mut c_void, object: *const c_char, n: i32, value: *mut *mut c_char) -> i32;
+        fn FcConfigDestroy(config: *mut c_void);
+    }
+    #[link(name = "pangocairo-1.0")]
+    extern "C" { fn pango_cairo_font_map_new() -> *mut c_void; }
+    #[link(name = "pangoft2-1.0")]
+    extern "C" { fn pango_fc_font_map_set_config(fontmap: *mut c_void, config: *mut c_void); }
+
+    // Dono dos objetos FFI: destrói na ordem inversa ao sair, mesmo em erro.
+    struct FontEnv { config: *mut c_void, fontmap: *mut c_void }
+    impl Drop for FontEnv {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.fontmap.is_null() { glib::gobject_ffi::g_object_unref(self.fontmap as *mut glib::gobject_ffi::GObject); }
+                if !self.config.is_null() { FcConfigDestroy(self.config); }
+            }
+        }
+    }
+
+    let cpath = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+    let (env, layout, family) = unsafe {
+        let config = FcInitLoadConfigAndFonts();
+        if config.is_null() { return None; }
+        let mut env = FontEnv { config, fontmap: std::ptr::null_mut() };
+        if FcConfigAppFontAddFile(config, cpath.as_ptr()) == 0 { return None; }
+        // FcSetApplication = 1: só as fontes adicionadas por FcConfigAppFontAddFile
+        let set = FcConfigGetFonts(config, 1);
+        if set.is_null() { return None; }
+        let nfont = *(set as *const i32);
+        let fonts = *(set as *const *mut *mut c_void).add(1);
+        if nfont <= 0 || fonts.is_null() { return None; }
+        let mut value: *mut c_char = std::ptr::null_mut();
+        let family_key = CString::new("family").ok()?;
+        if FcPatternGetString(*fonts, family_key.as_ptr(), 0, &mut value) != 0 || value.is_null() { return None; }
+        let family = std::ffi::CStr::from_ptr(value).to_str().ok()?.to_string();
+        env.fontmap = pango_cairo_font_map_new();
+        if env.fontmap.is_null() { return None; }
+        pango_fc_font_map_set_config(env.fontmap, config);
+        let fontmap = pango::FontMap::from_glib_none(env.fontmap as *mut pango::ffi::PangoFontMap);
+        let context = fontmap.create_context();
+        (env, pango::Layout::new(&context), family)
+    };
+    let _env = env; // vive até o fim da renderização
+
     let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, size, size).ok()?;
     {
         let cr = cairo::Context::new(&surface).ok()?;
         cr.set_source_rgb(1.0, 1.0, 1.0);
         cr.paint().ok()?;
         cr.set_source_rgb(0.12, 0.12, 0.14);
-        let layout = pango_cairo_layout(&cr)?;
         let mut desc = pango::FontDescription::new();
         desc.set_family(&family);
         desc.set_size((size as f64 * 0.44 * pango::SCALE as f64) as i32);

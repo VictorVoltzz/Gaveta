@@ -19,6 +19,7 @@ mkdir -p "$ROOT/usr/share/dbus-1/services"
 printf '[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=/usr/bin/gaveta --fm-dbus\n' \
     > "$ROOT/usr/share/dbus-1/services/org.freedesktop.FileManager1.service"
 chmod 644 "$ROOT/usr/share/dbus-1/services/org.freedesktop.FileManager1.service"
+install -Dm644 packaging/dev.VictorVoltzz.Gaveta.metainfo.xml "$ROOT/usr/share/metainfo/dev.VictorVoltzz.Gaveta.metainfo.xml"
 install -Dm644 README.md "$ROOT/usr/share/doc/gaveta/README.md"
 [ -f LICENSE ] && install -Dm644 LICENSE "$ROOT/usr/share/doc/gaveta/copyright"
 

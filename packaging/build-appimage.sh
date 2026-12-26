@@ -28,6 +28,8 @@ mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" \
          "$APPDIR/usr/share/dbus-1/services"
 install -m755 target/release/Gaveta "$APPDIR/usr/bin/gaveta"
 install -m644 Gaveta.desktop "$APPDIR/usr/share/applications/dev.VictorVoltzz.Gaveta.desktop"
+mkdir -p "$APPDIR/usr/share/metainfo"
+install -m644 packaging/dev.VictorVoltzz.Gaveta.metainfo.xml "$APPDIR/usr/share/metainfo/dev.VictorVoltzz.Gaveta.metainfo.xml"
 install -m644 packaging/dev.VictorVoltzz.Gaveta.svg \
     "$APPDIR/usr/share/icons/hicolor/scalable/apps/dev.VictorVoltzz.Gaveta.svg"
 cat > "$APPDIR/usr/share/dbus-1/services/org.freedesktop.FileManager1.service" <<'EOF'
