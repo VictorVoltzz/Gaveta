@@ -75,9 +75,10 @@ fn scan(dir: std::path::PathBuf, max: usize, live: &AtomicU64, ticket: u64) -> V
     out
 }
 
-// Cache em memória das miniaturas já decodificadas (chave: origem + é pasta + mtime).
+// Cache em memória das miniaturas já decodificadas (chave: origem + é pasta + mtime + tamanho;
+// o tamanho entra porque editar e salvar dentro do mesmo segundo mantém o mtime).
 // Por tamanho em bytes, descartando as mais antigas; guarda também "sem imagens" (lista vazia).
-type Key = (std::path::PathBuf, bool, i64);
+type Key = (std::path::PathBuf, bool, i64, i64);
 struct TexCache {
     map: std::collections::HashMap<Key, (Vec<gdk::Texture>, usize)>,
     order: std::collections::VecDeque<Key>,
@@ -692,7 +693,7 @@ impl FileIcon {
         // externo) desenharia por cima do ícone do aplicativo
         if is_desktop || net_entry.is_some() { return; }
         if let Some(path) = file_path {
-            let key = (path.clone(), is_dir, mtime);
+            let key = (path.clone(), is_dir, mtime, info.size());
             if let Some(tex) = cache_get(&key) {
                 // já está em memória: aparece na hora, sem atraso nem thread
                 imp.thumbs.replace(tex);
@@ -749,7 +750,7 @@ impl FileIcon {
                                 stamp = now;
                                 idle_tries = 0;
                                 mtime = now.1;
-                                key = (path.clone(), is_dir, mtime);
+                                key = (path.clone(), is_dir, mtime, now.0 as i64);
                                 if let Ok(i) = gio::File::for_path(&path).query_info("standard::content-type", gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE) {
                                     mime = i.content_type().map(|c| c.to_string());
                                 }
@@ -773,7 +774,7 @@ impl FileIcon {
                             stamp = now;
                             idle_tries = 0;
                             mtime = now.1;
-                            key = (path.clone(), is_dir, mtime);
+                            key = (path.clone(), is_dir, mtime, now.0 as i64);
                             if let Ok(i) = gio::File::for_path(&path).query_info("standard::content-type", gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE) {
                                 mime = i.content_type().map(|c| c.to_string());
                             }

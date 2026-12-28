@@ -135,15 +135,56 @@ fn size_of(p: &Path) -> u64 {
     } else if m.is_file() { m.len() } else { 0 }
 }
 
-// Se o destino já existe, usa "nome (cópia N).ext" (um diálogo de conflito fica para depois).
+// Padrão do nome da cópia (Configurações ▸ Geral ▸ Comportamento): vazio nas configurações segue o
+// padrão localizado do idioma atual (" (cópia #)", com o espaço); texto do usuário é respeitado em qualquer idioma.
+pub fn copy_name_pattern() -> String {
+    let custom = crate::settings::Settings::load().copy_name_pattern;
+    if custom.trim().is_empty() { crate::i18n::tr("copy_name_pattern_default") } else { custom }
+}
+
+// Aplica o padrão para a cópia de número `n`: cada sequência de # vira o número com zeros à esquerda
+// na largura da sequência (# -> 1, ## -> 01, ### -> 001). Sem #, o número entra depois do padrão
+// (" (cópia)" -> " (cópia)", " (cópia) 2"…). O padrão é aplicado exatamente como digitado, colado
+// ao nome base: o espaço separador faz parte do padrão (" -#", " item ##", "-#" sem espaço). "/" vira "-".
+pub fn apply_copy_pattern(pattern: &str, n: u32) -> String {
+    let pattern = pattern.replace('/', "-");
+    if !pattern.contains('#') {
+        return if n <= 1 { pattern } else { format!("{pattern} {n}") };
+    }
+    let mut out = String::new();
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '#' {
+            let mut width = 1;
+            while chars.peek() == Some(&'#') { chars.next(); width += 1; }
+            out.push_str(&format!("{n:0width$}"));
+        } else { out.push(c); }
+    }
+    out
+}
+
+// Nome livre de cópia ao lado de `p`, pelo padrão configurado: "arquivo (cópia 1).txt", "arquivo Item 001.txt"…
+// Teto de tentativas: padrão sem # e sem número livre não pode virar loop infinito.
+pub fn copy_name(p: &Path) -> PathBuf {
+    let (stem, ext) = if p.is_dir() {
+        (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), String::new())
+    } else {
+        (p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+         p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default())
+    };
+    let pattern = copy_name_pattern();
+    for n in 1..=100_000u32 {
+        let cand = p.with_file_name(format!("{stem}{}{ext}", apply_copy_pattern(&pattern, n)));
+        if fs::symlink_metadata(&cand).is_err() { return cand; }
+    }
+    p.with_file_name(format!("{stem} {}{ext}", std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)))
+}
+
+// Se o destino já existe, usa o nome de cópia pelo padrão (manter os dois, colar na mesma pasta, download).
 fn unique(p: &Path) -> PathBuf {
     if fs::symlink_metadata(p).is_err() { return p.to_path_buf(); }
-    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    (1..).map(|i| {
-        let suffix = crate::i18n::trf("copy_suffix", &[("n", &i.to_string())]);
-        p.with_file_name(format!("{stem} {suffix}{ext}"))
-    }).find(|c| fs::symlink_metadata(c).is_err()).unwrap()
+    copy_name(p)
 }
 
 // Copia um bloco pelo kernel. Devolve quantos bytes foram, ou None se copy_file_range não serve aqui
@@ -359,7 +400,7 @@ fn run(srcs: &[PathBuf], dest: &Path, mv: bool, p: &Progress) -> Result<(), Stri
         let sz = size_of(s);
         let (target, merge, policy) = if wanted == *s {
             if mv { p.confirmed.fetch_add(sz, Relaxed); continue; } // mover para onde já está
-            (unique(&wanted), false, None)                          // copiar na mesma pasta: "nome (cópia 1)"
+            (unique(&wanted), false, None)                          // copiar na mesma pasta: nome pelo padrão da cópia
         } else if wanted.starts_with(s) {
             return Err(crate::i18n::trf("copy_into_self", &[("path", &s.display().to_string())]));
         } else {
@@ -557,7 +598,7 @@ fn conflict_dialog(parent: &gtk::Window, c: Conflict, p: Arc<Progress>) {
 // ---------- download ao soltar do navegador ----------
 // Arrastar uma imagem/link do navegador entrega uma URI http(s) (text/uri-list), não um arquivo local:
 // quem solta precisa baixar. O download vai para um temporário na pasta de destino e só ganha o nome
-// final no fim (nada de arquivo pela metade com nome de verdade); nome repetido vira "nome (cópia N)",
+// final no fim (nada de arquivo pela metade com nome de verdade); nome repetido vira nome pelo padrão da cópia,
 // como numa cópia na mesma pasta. A leitura é pelo GIO/GVfs (backend http); se ele não estiver instalado
 // ou recusar, cai para o curl, se houver. Cookies e referer do navegador não vêm junto — site que exige
 // login ou bloqueia hotlink pode recusar, e aí o erro aparece na janela de progresso.
@@ -972,6 +1013,22 @@ mod tests {
             assert_eq!(p.confirmed.load(Relaxed), data.len() as u64);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_pattern_numbering() {
+        assert_eq!(apply_copy_pattern(" (cópia #)", 1), " (cópia 1)");
+        assert_eq!(apply_copy_pattern(" (cópia #)", 12), " (cópia 12)");
+        assert_eq!(apply_copy_pattern(" -#", 3), " -3");
+        assert_eq!(apply_copy_pattern("-#", 1), "-1");
+        assert_eq!(apply_copy_pattern(" item ##", 1), " item 01");
+        assert_eq!(apply_copy_pattern("P#", 2), "P2");
+        assert_eq!(apply_copy_pattern(" Item ###", 7), " Item 007");
+        assert_eq!(apply_copy_pattern("Arquivo ##", 123), "Arquivo 123");
+        assert_eq!(apply_copy_pattern("_#_##", 5), "_5_05");
+        assert_eq!(apply_copy_pattern(" (cópia)", 1), " (cópia)");
+        assert_eq!(apply_copy_pattern(" (cópia)", 2), " (cópia) 2");
+        assert_eq!(apply_copy_pattern("a/b #", 1), "a-b 1");
     }
 
     #[test]

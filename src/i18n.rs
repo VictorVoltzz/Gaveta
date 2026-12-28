@@ -236,6 +236,34 @@ pub fn origin(o: &str) -> String {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Sem a chave no inglês, o fallback devolve a própria chave na tela
+    // (foi o que aconteceu com "merge_replace_inside", só no pt-BR).
+    // Extras só são aceitos como forma plural ".few" de uma chave existente.
+    #[test]
+    fn catalogs_have_every_english_key() {
+        let en = embedded("en");
+        for (code, _) in EMBEDDED {
+            let cat = embedded(code);
+            for key in en.keys() {
+                assert!(cat.contains_key(key), "{code} sem a chave {key}");
+            }
+            for key in cat.keys() {
+                if !en.contains_key(key) {
+                    let base = key.strip_suffix(".few").unwrap_or(key);
+                    assert!(
+                        key.ends_with(".few") && en.contains_key(&format!("{base}.many")),
+                        "{code} com chave extra inesperada {key}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 pub fn relaunch(win: &gtk::Window) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let args: Vec<String> = std::env::args().skip(1).collect();

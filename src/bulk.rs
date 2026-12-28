@@ -94,7 +94,7 @@ fn apply(rows: &[(PathBuf, String)]) -> Result<Vec<(PathBuf, PathBuf)>, String> 
         .map(|(p, n)| (p.clone(), p.with_file_name(n))).collect())
 }
 
-pub fn open(parent: &gtk::Window, paths: Vec<PathBuf>, on_done: Rc<dyn Fn(Vec<(PathBuf, PathBuf)>)>) {
+pub fn open(parent: &gtk::Window, paths: Vec<PathBuf>, on_start: Rc<dyn Fn()>, on_done: Rc<dyn Fn(Vec<(PathBuf, PathBuf)>)>, on_cancel: Rc<dyn Fn()>) {
     let cfg = Settings::load();
     let paths = Rc::new(paths);
     let win = gtk::Window::builder().transient_for(parent).modal(true).title(crate::i18n::tr("bulk_title")).default_width(560).default_height(640).build();
@@ -192,12 +192,19 @@ pub fn open(parent: &gtk::Window, paths: Vec<PathBuf>, on_done: Rc<dyn Fn(Vec<(P
 
     { let w = win.clone(); cancel.connect_clicked(move |_| w.close()); }
     {
+        // fechar sem renomear (Cancelar, X, ferramenta externa) avisa quem chamou, para ele
+        // desfazer o que preparou (ex.: religar o monitor da pasta); sucesso avisa pelo on_done
+        let done = Rc::new(std::cell::Cell::new(false));
+        let (d, oc) = (done.clone(), on_cancel.clone());
+        win.connect_close_request(move |_| { if !d.get() { oc(); } glib::Propagation::Proceed });
         let (w, rows) = (win.clone(), rows.clone());
         ok.connect_clicked(move |_| {
+            on_start();
             let r = apply(&rows.borrow());
             match r {
-                Ok(new_paths) => { w.close(); on_done(new_paths); }
+                Ok(new_paths) => { done.set(true); w.close(); on_done(new_paths); }
                 Err(e) => {
+                    on_cancel();
                     let msg = crate::i18n::tr("cannot_rename");
                     gtk::AlertDialog::builder().message(msg.as_str()).detail(e.as_str()).build().show(Some(&w))
                 },

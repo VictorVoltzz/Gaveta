@@ -126,21 +126,7 @@ fn transfer(u: &Rc<Ui>, mv: bool, dest: &str) {
     }
 }
 
-// Nome livre ao lado do original: "arquivo (cópia).txt", "arquivo (cópia 2).txt"…
-fn sibling_name(p: &Path, suffix: &str) -> PathBuf {
-    let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-    let (stem, ext) = if p.is_dir() { (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), String::new()) } else {
-        (p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-         p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default())
-    };
-    let mut cand = dir.join(format!("{stem}{suffix}{ext}"));
-    let mut n = 2;
-    while cand.symlink_metadata().is_ok() {
-        cand = dir.join(format!("{stem}{} {n}){ext}", suffix.trim_end_matches(')')));
-        n += 1;
-    }
-    cand
-}
+// Nome livre ao lado do original: o mesmo gerador do padrão da cópia (copier::copy_name).
 
 pub(super) fn copy_tree_pub(src: &Path, dst: &Path) -> std::io::Result<()> { copy_tree(src, dst) }
 
@@ -328,9 +314,9 @@ pub(super) fn register(ui: &Rc<Ui>, win: &gtk::ApplicationWindow, h: Handles) {
         let u = ui.clone();
         add("duplicate", Rc::new(move || {
             let Some(t) = current(&u) else { return };
-            let (srcs, suffix) = (selected_paths(&t), i18n::tr("mn_copy_suffix"));
+            let srcs = selected_paths(&t);
             if srcs.is_empty() { return; }
-            let pairs: Vec<(PathBuf, PathBuf)> = srcs.iter().map(|p| (p.clone(), sibling_name(p, &suffix))).collect();
+            let pairs: Vec<(PathBuf, PathBuf)> = srcs.iter().map(|p| (p.clone(), crate::copier::copy_name(p))).collect();
             let u2 = u.clone();
             // fora da thread principal: pastas grandes não travam a janela
             glib::spawn_future_local(async move {

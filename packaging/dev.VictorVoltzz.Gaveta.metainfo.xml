@@ -54,6 +54,11 @@
   </keywords>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.1.5" date="2026-12-26">
+      <description>
+        <p>Fixed font previews for fonts that are not installed, and added AppStream metadata to the packages.</p>
+      </description>
+    </release>
     <release version="1.1.4" date="2026-12-25">
       <description>
         <p>Font previews drawn with the font itself, and thumbnails for AppImage, .exe and .ico files, including in the folder mosaic.</p>

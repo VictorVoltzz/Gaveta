@@ -177,6 +177,28 @@ pub fn open(
     option(&b, &cfg, &i18n::tr("pref_expand_rows_drag"), |s| s.expand_rows_on_drag, |s, v| s.expand_rows_on_drag = v, None);
     option(&b, &cfg, &i18n::tr("hidden_last"), |s| s.hidden_last, |s, v| s.hidden_last = v, Some(on_refresh.clone()));
     option(&b, &cfg, &i18n::tr("pref_folders_first"), |s| s.folders_first, |s, v| s.folders_first = v, None);
+    {
+        // Padrão do nome da cópia: mostra o padrão localizado; voltar a ele (ou apagar) grava vazio,
+        // que segue o idioma. Texto diferente é do usuário e vale em qualquer idioma.
+        let row = gtk::Box::builder().spacing(8).margin_top(4).build();
+        row.append(&gtk::Label::builder().label(i18n::tr("pref_copy_name_pattern")).xalign(0.0).build());
+        let entry = gtk::Entry::builder().width_chars(24).build();
+        let localized = i18n::tr("copy_name_pattern_default");
+        let custom = cfg.borrow().copy_name_pattern.clone();
+        entry.set_text(if custom.trim().is_empty() { &localized } else { &custom });
+        let c = cfg.clone();
+        entry.connect_changed(move |e| {
+            let text = e.text().to_string();
+            let mut d = c.borrow_mut();
+            d.copy_name_pattern = if text.trim().is_empty() || text == localized { String::new() } else { text };
+            d.save();
+        });
+        row.append(&entry);
+        b.append(&row);
+        let hint = gtk::Label::builder().label(i18n::tr("pref_copy_name_pattern_hint")).xalign(0.0).wrap(true).build();
+        hint.add_css_class("dim-label");
+        b.append(&hint);
+    }
     section(&b, &i18n::tr("heading_exec_text"));
     radio_group(&b, &cfg, &[
         (&i18n::tr("pref_exec_run"), "run"),

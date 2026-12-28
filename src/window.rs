@@ -46,6 +46,9 @@ struct Tab {
     fresh: Cell<bool>,
     sctl: Rc<sorting::SortCtl>, // ordenação e agrupamento desta aba
     crumb_trail: RefCell<Option<PathBuf>>, // caminho mais fundo já visitado: voltar pelo breadcrumb não apaga o que estava à frente
+    watch: RefCell<Option<gio::FileMonitor>>, // vigia própria da pasta (ver arm_watchdog)
+    watch_src: RefCell<Option<glib::SourceId>>,
+    watch_changed: RefCell<std::collections::HashSet<String>>,
 }
 
 struct Group {
@@ -148,6 +151,74 @@ fn reload(t: &Tab) {
     t.dir.set_file(None::<&gio::File>);
     t.dir.set_file(Some(&f));
     t.hist.borrow_mut().moving = false;
+}
+
+// Vigia da pasta, além do monitor interno do DirectoryList: depois de uma rajada grande de
+// mudanças (renomeação em massa) o monitor do DirectoryList já foi visto parar de entregar
+// eventos — a vista congelava e só o F5 mostrava cópias novas e miniaturas atualizadas.
+// Esta vigia só observa: coalesce os eventos (1,5 s de silêncio, tempo do DirectoryList assentar) e confere se o modelo
+// reflete o disco; se não refletir, recarrega uma vez. No caminho normal não faz nada.
+fn arm_watchdog(t: &Rc<Tab>) {
+    if let Some(src) = t.watch_src.borrow_mut().take() { src.remove(); }
+    t.watch_changed.borrow_mut().clear();
+    let mon = t.dir.file().and_then(|f| f.monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE).ok());
+    if let Some(m) = &mon {
+        m.set_rate_limit(200);
+        let weak = Rc::downgrade(t);
+        m.connect_changed(move |_, file, other, _ev| {
+            let Some(t) = weak.upgrade() else { return };
+            for f in [Some(file), other].into_iter().flatten() {
+                if let Some(n) = f.basename() { t.watch_changed.borrow_mut().insert(n.to_string_lossy().into_owned()); }
+            }
+            if let Some(src) = t.watch_src.borrow_mut().take() { src.remove(); }
+            let weak2 = Rc::downgrade(&t);
+            let id = glib::timeout_add_local_once(std::time::Duration::from_millis(1500), move || {
+                if let Some(t) = weak2.upgrade() { watchdog_check(&t, 0); }
+            });
+            *t.watch_src.borrow_mut() = Some(id);
+        });
+    }
+    *t.watch.borrow_mut() = mon;
+}
+
+fn watchdog_check(t: &Rc<Tab>, tries: u32) {
+    *t.watch_src.borrow_mut() = None;
+    let Some(path) = t.dir.file().and_then(|f| f.path()) else { return };
+    if t.dir.is_loading() {
+        // enumeração em andamento (ex.: o reload de religar o monitor): espera ela assentar;
+        // se nunca assentar, recarrega mesmo assim depois de algumas tentativas
+        if tries < 8 {
+            let weak = Rc::downgrade(t);
+            let id = glib::timeout_add_local_once(std::time::Duration::from_millis(1500), move || {
+                if let Some(t) = weak.upgrade() { watchdog_check(&t, tries + 1); }
+            });
+            *t.watch_src.borrow_mut() = Some(id);
+            return;
+        }
+    }
+    let changed: Vec<String> = t.watch_changed.borrow_mut().drain().collect();
+    if changed.is_empty() { return; }
+    let disk: std::collections::HashSet<String> = std::fs::read_dir(&path)
+        .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    let model: std::collections::HashMap<String, i64> = (0..t.dir.n_items()).filter_map(|i| {
+        let info = t.dir.item(i).and_downcast::<gio::FileInfo>()?;
+        Some((info.name().to_string_lossy().into_owned(), info.modification_date_time().map_or(0, |d| d.to_unix())))
+    }).collect();
+    let names_differ = disk.len() != model.len() || disk.iter().any(|n| !model.contains_key(n));
+    // conteúdo editado por fora (imagem salva no editor): o nome é o mesmo, o mtime é que muda
+    let stale_content = changed.iter().any(|n| {
+        let (Some(&model_mtime), Ok(meta)) = (model.get(n), std::fs::metadata(path.join(n))) else { return false };
+        let disk_mtime = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs() as i64);
+        disk_mtime > model_mtime
+    });
+    if names_differ || stale_content {
+        // recarrega sem perder a seleção do usuário
+        let sel = selected_paths(t);
+        reload(t);
+        if !sel.is_empty() { select_after(t, sel); }
+    }
 }
 
 // Seleciona os itens recém-criados em toda aba/painel que esteja mostrando `dest` (soltar, colar, criar link…).
@@ -1728,6 +1799,7 @@ fn new_pane(ui: &Rc<Ui>, path: &str, group: &Rc<Group>) -> Rc<Tab> {
         zoom: Cell::new(ui.zoom.value()),
         zoom_set: Cell::new(false),
         pending: RefCell::new(vec![]), last_dir: RefCell::new(None), fresh: Cell::new(false), sctl: sctl.clone(), crumb_trail: RefCell::new(None),
+        watch: RefCell::new(None), watch_src: RefCell::new(None), watch_changed: RefCell::new(Default::default()),
     });
     {
         // mudou a ordenação/agrupamento (menu ou cabeçalho da lista): lembra por pasta
@@ -1736,7 +1808,8 @@ fn new_pane(ui: &Rc<Ui>, path: &str, group: &Rc<Group>) -> Rc<Tab> {
     }
     *tab_cell.borrow_mut() = Rc::downgrade(&tab);
     tab.stack.set_visible_child_name(mode_name(&tab));
-    { let (u, t) = (ui.clone(), tab.clone()); dir.connect_file_notify(move |_| dir_changed(&u, &t)); }
+    { let (u, t) = (ui.clone(), tab.clone()); dir.connect_file_notify(move |_| { dir_changed(&u, &t); arm_watchdog(&t); }); }
+    arm_watchdog(&tab);
     { let u = ui.clone(); sel.connect_selection_changed(move |_, _, _| schedule_status(&u)); }
     { let u = ui.clone(); tab.adv.sel.connect_selection_changed(move |_, _, _| schedule_status(&u)); }
     {
@@ -3263,12 +3336,35 @@ pub fn build(app: &gtk::Application, arg: Option<&str>, select: Vec<PathBuf>) {
             if p.is_empty() { return; }
             // um item só: o nome vira um campo de edição no próprio lugar; vários: renomeação em lote
             if let [one] = p.as_slice() { if !t.adv.showing() { wa::inline_rename(&u, &t, one.clone()); return; } }
-            let (tab, u2) = (t.clone(), u.clone());
-            bulk::open(u.win.upcast_ref(), p, Rc::new(move |pairs| {
+            // Renomear em massa com o monitor ligado gera 2 eventos por arquivo (temporário +
+            // final): a vista repinta/reordena a cada um (a tela pisca) e a rajada já deixou o
+            // monitor do DirectoryList morto, congelando a vista até o F5. Então desliga o
+            // monitor dos painéis que mostram a pasta só durante a renomeação; religar recarrega
+            // a pasta uma única vez, sem reload() extra por cima.
+            let parent = p.first().and_then(|x| x.parent().map(|d| d.to_path_buf()));
+            let panes: Vec<Rc<Tab>> = u.groups.borrow().iter().flat_map(|g| g.panes.borrow().clone())
+                .filter(|t| tab_path(t) == parent).collect();
+            let suspended = Rc::new(Cell::new(false));
+            let on_start: Rc<dyn Fn()> = {
+                let (panes, suspended) = (panes.clone(), suspended.clone());
+                Rc::new(move || {
+                    if suspended.replace(true) { return; }
+                    for t in &panes { t.dir.set_monitored(false); }
+                })
+            };
+            let restore: Rc<dyn Fn()> = {
+                let (panes, suspended) = (panes.clone(), suspended.clone());
+                Rc::new(move || {
+                    if !suspended.replace(false) { return; }
+                    for t in &panes { t.dir.set_monitored(true); }
+                })
+            };
+            let (tab, u2, restore_done) = (t.clone(), u.clone(), restore.clone());
+            bulk::open(u.win.upcast_ref(), p, on_start, Rc::new(move |pairs| {
+                restore_done();
                 record_undo(&u2, UndoOp { kind: UndoKind::Rename, pairs: pairs.clone(), created_dir: false });
-                reload(&tab);
                 select_after(&tab, pairs.into_iter().map(|(_, d)| d).collect());
-            }));
+            }), restore);
         }));
     }
     {
