@@ -53,23 +53,55 @@ fn raw_of(pb: &gtk::gdk_pixbuf::Pixbuf) -> Raw {
     Raw { w: pb.width(), h: pb.height(), alpha: pb.has_alpha(), stride: pb.rowstride() as usize, bytes: pb.read_pixel_bytes() }
 }
 
-// Roda em thread: escolhe até `max` imagens da pasta e pega a miniatura de 128px (do cache ou decodificando).
-fn scan(dir: std::path::PathBuf, max: usize, live: &AtomicU64, ticket: u64) -> Vec<Raw> {
-    let Ok(rd) = std::fs::read_dir(&dir) else { return vec![] };
+// Candidato a miniatura externa no mosaico: (caminho, mime, mtime).
+type ExtCand = (std::path::PathBuf, String, i64);
+
+// Roda em thread (pool de decodificação): escolhe até `max` miniaturas da pasta a 128px.
+// Imagem/especial decodifica aqui; tipo com thumbnailer externo (vídeo, PDF etc.) entra se já
+// estiver no cache, senão volta como candidato para a fila externa — gerar processo externo aqui
+// travaria a decodificação das outras células. Candidatos limitados: o mosaico precisa de poucos.
+fn scan(dir: std::path::PathBuf, max: usize, live: &AtomicU64, ticket: u64) -> (Vec<Raw>, Vec<ExtCand>) {
+    let Ok(rd) = std::fs::read_dir(&dir) else { return (vec![], vec![]) };
     let mut out = vec![];
+    let mut ext: Vec<ExtCand> = vec![];
     for e in rd.flatten().take(300) {
-        if live.load(Relaxed) != ticket { return vec![]; }
+        if live.load(Relaxed) != ticket { return (vec![], vec![]); }
+        if out.len() == max { break; }
         let p = e.path();
-        if !image_ext(&p) && !crate::thumbnailer::special_ext(&p) { continue; }
         let mtime = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
-        let pb = if crate::thumbnailer::special_ext(&p) {
-            crate::thumbnailer::decode_special(&p, 128, mtime)
-        } else {
-            crate::thumbnailer::decode_native(&p, 128, mtime)
-        };
-        if let Some(pb) = pb {
+        if crate::thumbnailer::special_ext(&p) || image_ext(&p) {
+            let pb = if crate::thumbnailer::special_ext(&p) {
+                crate::thumbnailer::decode_special(&p, 128, mtime)
+            } else {
+                crate::thumbnailer::decode_native(&p, 128, mtime)
+            };
+            if let Some(pb) = pb { out.push(raw_of(&pb)); }
+            continue;
+        }
+        // demais tipos só se houver thumbnailer externo instalado para o mime (vídeo, PDF…)
+        if ext.len() >= max * 3 { continue; }
+        let (ct, _) = gio::content_type_guess(Some(&p), &[]);
+        let mime = ct.to_string();
+        if mime.is_empty() || !crate::thumbnailer::has_external(&mime) { continue; }
+        if let Some(pb) = crate::thumbnailer::cached(&p, 128, mtime) {
             out.push(raw_of(&pb));
-            if out.len() == max { break; }
+        } else if !crate::thumbnailer::recently_failed(&p, mtime) {
+            ext.push((p, mime, mtime));
+        }
+    }
+    (out, ext)
+}
+
+// Fila externa: completa o mosaico gerando miniaturas (vídeo/PDF) até `max`, com teto de
+// tentativas para pasta cheia de arquivo quebrado não ocupar a fila (falha ganha marcador).
+fn scan_external(mut out: Vec<Raw>, ext: Vec<ExtCand>, max: usize, live: &AtomicU64, ticket: u64) -> Vec<Raw> {
+    let mut tries = 0;
+    for (p, mime, mtime) in ext {
+        if out.len() == max || tries >= max * 2 { break; }
+        if live.load(Relaxed) != ticket || !THUMBS_ON.load(Relaxed) { return vec![]; }
+        tries += 1;
+        if let Some(pb) = crate::thumbnailer::generate_external(&p, &mime, 128, mtime) {
+            out.push(raw_of(&pb));
         }
     }
     out
@@ -113,7 +145,7 @@ fn cache_put(k: Key, v: Vec<gdk::Texture>) {
 
 // Primeira etapa (pool de decodificação): cache, imagem comum ou mosaico de pasta. Vídeos e afins que
 // precisam de thumbnailer externo voltam como `External` para a outra fila.
-enum Stage { Done(Vec<Raw>), External }
+enum Stage { Done(Vec<Raw>), External, ExternalFolder(Vec<Raw>, Vec<ExtCand>) }
 
 fn image_ext(path: &std::path::Path) -> bool {
     path.extension().and_then(|e| e.to_str()).map_or(false, |e| {
@@ -139,7 +171,10 @@ fn meta_stamp(path: &std::path::Path) -> (u64, i64) {
 
 fn decode_stage(path: std::path::PathBuf, is_dir: bool, mime: Option<String>, mtime: i64, live: &AtomicU64, ticket: u64) -> Stage {
     if live.load(Relaxed) != ticket || !THUMBS_ON.load(Relaxed) { return Stage::Done(vec![]); } // item já reciclado
-    if is_dir { return Stage::Done(scan(path, 3, live, ticket)); }
+    if is_dir {
+        let (out, ext) = scan(path, 3, live, ticket);
+        return if out.len() < 3 && !ext.is_empty() { Stage::ExternalFolder(out, ext) } else { Stage::Done(out) };
+    }
     if let Some(pb) = crate::thumbnailer::cached(&path, 256, mtime) { return Stage::Done(vec![raw_of(&pb)]); }
     let m = mime.as_deref().unwrap_or("");
     // pela extensão também: arquivo que outro programa ainda está escrevendo pode nascer com mime
@@ -727,6 +762,11 @@ impl FileIcon {
                         Stage::External => {
                             let (p2, m, l2) = (path.clone(), mime.clone().unwrap_or_default(), live.clone());
                             let Ok(r) = submit(Kind::External, move || external_stage(p2, m, mtime, &l2, ticket)).await else { return };
+                            r
+                        }
+                        Stage::ExternalFolder(out, ext) => {
+                            let l2 = live.clone();
+                            let Ok(r) = submit(Kind::External, move || scan_external(out, ext, 3, &l2, ticket)).await else { return };
                             r
                         }
                     };
