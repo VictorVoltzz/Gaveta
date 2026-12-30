@@ -94,17 +94,23 @@ fn scan(dir: std::path::PathBuf, max: usize, live: &AtomicU64, ticket: u64) -> (
 
 // Fila externa: completa o mosaico gerando miniaturas (vídeo/PDF) até `max`, com teto de
 // tentativas para pasta cheia de arquivo quebrado não ocupar a fila (falha ganha marcador).
-fn scan_external(mut out: Vec<Raw>, ext: Vec<ExtCand>, max: usize, live: &AtomicU64, ticket: u64) -> Vec<Raw> {
+// O segundo retorno diz se o teto cortou com candidato sobrando: nesse caso o mosaico pode
+// estar parcial (ex.: 2 vídeos bons e 4 quebrados nas 6 tentativas, com vídeo bom depois) e
+// quem chama refaz a varredura — os que falharam ganharam marcador e saem da lista, então a
+// próxima rodada alcança os candidatos seguintes em vez de guardar o mosaico incompleto.
+fn scan_external(mut out: Vec<Raw>, ext: Vec<ExtCand>, max: usize, live: &AtomicU64, ticket: u64) -> (Vec<Raw>, bool) {
     let mut tries = 0;
+    let total = ext.len();
     for (p, mime, mtime) in ext {
         if out.len() == max || tries >= max * 2 { break; }
-        if live.load(Relaxed) != ticket || !THUMBS_ON.load(Relaxed) { return vec![]; }
+        if live.load(Relaxed) != ticket || !THUMBS_ON.load(Relaxed) { return (vec![], false); }
         tries += 1;
         if let Some(pb) = crate::thumbnailer::generate_external(&p, &mime, 128, mtime) {
             out.push(raw_of(&pb));
         }
     }
-    out
+    let cut = out.len() < max && tries >= max * 2 && tries < total;
+    (out, cut)
 }
 
 // Cache em memória das miniaturas já decodificadas (chave: origem + é pasta + mtime + tamanho;
@@ -753,16 +759,17 @@ impl FileIcon {
                 let mut stamp = meta_stamp(&path);
                 let mut idle_tries = 0;
                 let mut waits = 0;
+                let mut folder_retries = 0;
                 'outer: loop {
                     let (p1, m1, l1) = (path.clone(), mime.clone(), live.clone());
                     let Ok(stage) = submit(Kind::Decode, move || decode_stage(p1, is_dir, m1, mtime, &l1, ticket)).await else { return };
                     if this.imp().ticket.load(Relaxed) != ticket { return; }
-                    let raws = match stage {
-                        Stage::Done(r) => r,
+                    let (raws, mosaic_cut) = match stage {
+                        Stage::Done(r) => (r, false),
                         Stage::External => {
                             let (p2, m, l2) = (path.clone(), mime.clone().unwrap_or_default(), live.clone());
                             let Ok(r) = submit(Kind::External, move || external_stage(p2, m, mtime, &l2, ticket)).await else { return };
-                            r
+                            (r, false)
                         }
                         Stage::ExternalFolder(out, ext) => {
                             let l2 = live.clone();
@@ -771,6 +778,12 @@ impl FileIcon {
                         }
                     };
                     if this.imp().ticket.load(Relaxed) != ticket { return; }
+                    // mosaico parcial cortado pelo teto de tentativas: refaz a varredura (os
+                    // quebrados já têm marcador e não voltam) em vez de guardar incompleto
+                    if mosaic_cut && folder_retries < 2 {
+                        folder_retries += 1;
+                        continue 'outer;
+                    }
                     if !raws.is_empty() {
                         let tex: Vec<gdk::Texture> = raws.iter().map(|r| {
                             let fmt = if r.alpha { gdk::MemoryFormat::R8g8b8a8 } else { gdk::MemoryFormat::R8g8b8 };

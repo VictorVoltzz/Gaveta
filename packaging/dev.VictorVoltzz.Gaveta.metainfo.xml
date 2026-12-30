@@ -54,6 +54,11 @@
   </keywords>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.1.8" date="2026-12-30">
+      <description>
+        <p>Folder thumbnail mosaics no longer stay incomplete when some videos fail to generate thumbnails.</p>
+      </description>
+    </release>
     <release version="1.1.7" date="2026-12-29">
       <description>
         <p>Folder thumbnails now include videos and other types served by external thumbnailers.</p>
