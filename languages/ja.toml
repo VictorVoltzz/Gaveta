@@ -244,6 +244,10 @@
 "arc_bad_name" = "名前を空にしたり、フォルダーを含めたりはできません。"
 "arc_inside" = "アーカイブが、圧縮する中身の内側に作られてしまいます。"
 "arc_help" = "Gaveta は 7-Zip を使い、実際の進捗を表示します。別のツールは自分のウィンドウを開きます。未インストールのものは表示で分かります。"
+"arc_password_title" = "パスワードが必要です"
+"arc_password_ask" = "「{name}」はパスワードで保護されています。展開するにはパスワードを入力してください:"
+"arc_password_wrong" = "パスワードが違います。もう一度お試しください。"
+"arc_password_label" = "パスワード:"
 
 "link_target_label" = "リンク先："
 "link_target_failed" = "リンク先を変更できませんでした。"

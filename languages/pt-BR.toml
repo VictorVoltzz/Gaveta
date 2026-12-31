@@ -254,6 +254,10 @@
 "arc_bad_name" = "O nome não pode ficar vazio nem conter uma pasta."
 "arc_inside" = "O compactado ficaria dentro do que está sendo compactado."
 "arc_help" = "O Gaveta usa o 7-Zip e mostra o progresso de verdade. Outra ferramenta abre a janela dela. As que não estão instaladas aparecem marcadas."
+"arc_password_title" = "Senha necessária"
+"arc_password_ask" = "“{name}” está protegido por senha. Digite a senha para extrair:"
+"arc_password_wrong" = "Senha incorreta. Tente de novo."
+"arc_password_label" = "Senha:"
 "arc_dest_folder" = "Pasta de destino"
 "arc_choose_folder" = "Escolher pasta…"
 

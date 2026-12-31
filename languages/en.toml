@@ -245,6 +245,10 @@
 "arc_bad_name" = "The name cannot be empty or contain a folder."
 "arc_inside" = "The archive would be created inside what is being compressed."
 "arc_help" = "Gaveta uses 7-Zip and shows real progress. Another tool opens its own window. Tools that are not installed are marked."
+"arc_password_title" = "Password required"
+"arc_password_ask" = "“{name}” is password-protected. Enter the password to extract it:"
+"arc_password_wrong" = "Incorrect password. Try again."
+"arc_password_label" = "Password:"
 "arc_dest_folder" = "Destination folder"
 "arc_choose_folder" = "Choose folder…"
 

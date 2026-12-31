@@ -4,7 +4,7 @@ use crate::{i18n, settings::Settings};
 use gtk::{gio, glib, prelude::*};
 use std::{
     cell::RefCell, fs, io::Read, path::{Path, PathBuf}, process::{Command, Stdio},
-    sync::{atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed}, Arc, Mutex},
+    sync::{atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed}, Arc, Condvar, Mutex},
     rc::Rc, time::Duration,
 };
 use std::os::unix::process::CommandExt;
@@ -45,6 +45,9 @@ const ARCHIVE_EXT: &[&str] = &[
     ".7z", ".zip", ".rar", ".tar", ".gz", ".bz2", ".xz", ".cab", ".iso", ".lzma", ".zst", ".arj", ".lzh",
 ];
 
+// Pedido de senha da thread de extração para a interface (a senha nunca vai para log nem config).
+struct PwAsk { archive: String, wrong: bool }
+
 struct Job {
     pct: AtomicU64,
     pulse: AtomicBool,
@@ -54,6 +57,9 @@ struct Job {
     error: Mutex<Option<String>>,
     status: Mutex<String>,
     created: Mutex<Vec<PathBuf>>,
+    pw_ask: Mutex<Option<PwAsk>>,
+    pw_answer: Mutex<Option<Option<String>>>,
+    pw_cv: Condvar,
 }
 
 impl Job {
@@ -62,7 +68,25 @@ impl Job {
             pct: AtomicU64::new(0), pulse: AtomicBool::new(pulse), done: AtomicBool::new(false),
             cancel: AtomicBool::new(false), pid: AtomicU32::new(0), error: Mutex::new(None),
             status: Mutex::new(status), created: Mutex::new(vec![]),
+            pw_ask: Mutex::new(None), pw_answer: Mutex::new(None), pw_cv: Condvar::new(),
         })
+    }
+
+    // Bloqueia a thread de extração até a interface responder (None = usuário cancelou).
+    fn ask_password(&self, archive: &str, wrong: bool) -> Option<String> {
+        *self.pw_answer.lock().unwrap() = None;
+        *self.pw_ask.lock().unwrap() = Some(PwAsk { archive: archive.to_string(), wrong });
+        let mut ans = self.pw_answer.lock().unwrap();
+        while ans.is_none() && !self.cancel.load(Relaxed) {
+            ans = self.pw_cv.wait(ans).unwrap();
+        }
+        ans.take().flatten()
+    }
+
+    fn answer_password(&self, pw: Option<String>) {
+        *self.pw_answer.lock().unwrap() = Some(pw);
+        *self.pw_ask.lock().unwrap() = None;
+        self.pw_cv.notify_all();
     }
 }
 
@@ -269,9 +293,15 @@ fn pump(mut stdout: impl Read, job: &Job, phase: u64, phases: u64) {
 }
 
 fn run_7z(bin: &Path, cwd: &Path, args: &[String], job: &Job, phase: u64, phases: u64) -> Result<(), String> {
+    run_7z_pw(bin, cwd, args, job, phase, phases, None)
+}
+
+fn run_7z_pw(bin: &Path, cwd: &Path, args: &[String], job: &Job, phase: u64, phases: u64, password: Option<&str>) -> Result<(), String> {
     if job.cancel.load(Relaxed) { return Ok(()); }
     let mut cmd = Command::new(bin);
-    cmd.process_group(0).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).args(args);
+    cmd.process_group(0).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(pw) = password { cmd.arg(format!("-p{pw}")); }
+    cmd.args(args);
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let pid = child.id();
     job.pid.store(pid, Relaxed);
@@ -352,6 +382,56 @@ fn compress_with_7z(bin: &Path, sources: &[PathBuf], dest: &Path, kind: &str, le
     result
 }
 
+// O erro do 7z é de senha? (zip/7z/rar protegidos, cabeçalho cifrado ou senha errada)
+fn password_error(log: &str) -> bool {
+    let l = log.to_lowercase();
+    l.contains("wrong password") || l.contains("password is incorrect")
+        || l.contains("cannot open encrypted") || l.contains("enter password")
+        || (l.contains("encrypted") && l.contains("password"))
+}
+
+// Listagem técnica do 7z (`l -slt`): algum item cifrado? Devolve também os nomes de topo,
+// usados para limpar extração parcial de tentativa com senha errada.
+fn probe_archive(bin: &Path, cwd: &Path, archive: &Path) -> (bool, Vec<String>) {
+    let out = Command::new(bin).current_dir(cwd).stdin(Stdio::null())
+        .args(["l", "-slt", "-sccUTF-8", "-bso1", "-bse2", "-bb0", "-y", "-p"])
+        .arg(archive).output();
+    let Ok(out) = out else { return (false, vec![]) };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    let mut encrypted = password_error(&err) || password_error(&text);
+    let mut tops: Vec<String> = vec![];
+    for line in text.lines() {
+        let line = line.trim();
+        if line == "Encrypted = +" { encrypted = true; }
+        if let Some(path) = line.strip_prefix("Path = ") {
+            // a primeira ocorrência é o próprio arquivo; as seguintes são os itens
+            let top = path.split(['/', '\\']).next().unwrap_or("").to_string();
+            if !top.is_empty() && !tops.contains(&top) { tops.push(top); }
+        }
+    }
+    if tops.len() > 1 { tops.remove(0); }
+    (encrypted, tops)
+}
+
+fn top_names(dest: &Path) -> Vec<String> {
+    fs::read_dir(dest).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default()
+}
+
+// Apaga o que uma tentativa com senha errada criou no destino (só nomes novos vindos do arquivo;
+// sem listagem — cabeçalho cifrado — apaga os nomes novos, que só podem ser da tentativa).
+fn clean_partial(dest: &Path, before: &[String], tops: &[String]) {
+    for name in top_names(dest) {
+        if before.contains(&name) { continue; }
+        let from_archive = tops.is_empty() || tops.iter().any(|t| {
+            name == *t || name.starts_with(&format!("{}_", t.rsplit_once('.').map(|(s, _)| s).unwrap_or(t)))
+        });
+        if !from_archive { continue; }
+        let p = dest.join(&name);
+        if p.is_dir() && !p.is_symlink() { let _ = fs::remove_dir_all(&p); } else { let _ = fs::remove_file(&p); }
+    }
+}
+
 fn extract_with_7z(bin: &Path, archives: &[PathBuf], to_folder: bool, job: &Job) -> Result<Vec<PathBuf>, String> {
     let n = archives.len().max(1) as u64;
     let mut made = vec![];
@@ -359,17 +439,93 @@ fn extract_with_7z(bin: &Path, archives: &[PathBuf], to_folder: bool, job: &Job)
         if job.cancel.load(Relaxed) { break; }
         let parent = archive.parent().unwrap_or_else(|| Path::new("/")).to_path_buf();
         let dest = if to_folder { parent.join(stem_of(archive)) } else { parent.clone() };
+        let dest_existed = dest.exists();
         if to_folder { let _ = fs::create_dir_all(&dest); }
-        *job.status.lock().unwrap() = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        *job.status.lock().unwrap() = name.clone();
         let o = format!("-o{}", dest.display());
         let args = vec![
             "x".into(), "-sccUTF-8".into(), "-bsp1".into(), "-bso0".into(), "-bse2".into(), "-bb0".into(), "-y".into(), "-aou".into(),
             o, archive.display().to_string(),
         ];
-        run_7z(bin, &parent, &args, job, i as u64, n)?;
-        if to_folder { made.push(dest); }
+        let (encrypted, tops) = probe_archive(bin, &parent, archive);
+        let before = top_names(&dest);
+        if !encrypted {
+            match run_7z(bin, &parent, &args, job, i as u64, n) {
+                Ok(()) => { if to_folder { made.push(dest); } continue; }
+                Err(e) if password_error(&e) => { clean_partial(&dest, &before, &tops); }
+                Err(e) => return Err(e),
+            }
+        }
+        // Protegido por senha: pede, tenta, e senha errada pede de novo até o usuário cancelar.
+        let mut wrong = false;
+        loop {
+            if job.cancel.load(Relaxed) { break; }
+            let Some(pw) = job.ask_password(&name, wrong) else {
+                job.cancel.store(true, Relaxed);
+                // não deixa a pasta de destino vazia que nós criamos
+                if to_folder && !dest_existed { let _ = fs::remove_dir(&dest); }
+                break;
+            };
+            match run_7z_pw(bin, &parent, &args, job, i as u64, n, Some(&pw)) {
+                Ok(()) => { if to_folder { made.push(dest.clone()); } break; }
+                Err(e) if password_error(&e) && !job.cancel.load(Relaxed) => {
+                    clean_partial(&dest, &before, &tops);
+                    wrong = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
     Ok(made)
+}
+
+fn password_dialog(parent: &gtk::Window, archive: &str, wrong: bool, job: Arc<Job>, open: Rc<std::cell::Cell<bool>>) {
+    let win = gtk::Window::builder()
+        .transient_for(parent)
+        .title(i18n::tr("arc_password_title"))
+        .default_width(420)
+        .resizable(false)
+        .build();
+    let root = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(10)
+        .margin_start(16).margin_end(16).margin_top(16).margin_bottom(16).build();
+    let msg = gtk::Label::builder().label(i18n::trf("arc_password_ask", &[("name", archive)])).xalign(0.0).wrap(true).build();
+    root.append(&msg);
+    if wrong {
+        let w = gtk::Label::builder().label(i18n::tr("arc_password_wrong")).xalign(0.0).wrap(true).build();
+        w.add_css_class("error");
+        root.append(&w);
+    }
+    let row = gtk::Box::builder().spacing(8).build();
+    row.append(&gtk::Label::builder().label(i18n::tr("arc_password_label")).xalign(0.0).build());
+    let entry = gtk::PasswordEntry::builder().hexpand(true).show_peek_icon(true).build();
+    row.append(&entry);
+    root.append(&row);
+    let buttons = gtk::Box::builder().spacing(8).halign(gtk::Align::End).build();
+    let cancel = gtk::Button::with_label(&i18n::tr("cancel"));
+    let ok = gtk::Button::with_label(&i18n::tr("extract"));
+    ok.add_css_class("suggested-action");
+    buttons.append(&cancel);
+    buttons.append(&ok);
+    root.append(&buttons);
+    win.set_child(Some(&root));
+    let done = Rc::new(std::cell::Cell::new(false));
+    let finish = {
+        let (win, job, open, done, entry) = (win.clone(), job.clone(), open.clone(), done.clone(), entry.clone());
+        move |submit: bool| {
+            if done.get() { return; }
+            done.set(true);
+            job.answer_password(submit.then(|| entry.text().to_string()));
+            open.set(false);
+            win.close();
+        }
+    };
+    { let f = finish.clone(); ok.connect_clicked(move |_| f(true)); }
+    { let f = finish.clone(); cancel.connect_clicked(move |_| f(false)); }
+    { let f = finish.clone(); entry.connect_activate(move |_| f(true)); }
+    { let f = finish; win.connect_close_request(move |_| { f(false); glib::Propagation::Proceed }); }
+    win.present();
+    entry.grab_focus();
 }
 
 fn show_job(parent: &gtk::Window, title: &str, job: Arc<Job>, on_done: Rc<dyn Fn(Vec<PathBuf>)>) {
@@ -389,6 +545,7 @@ fn show_job(parent: &gtk::Window, title: &str, job: Arc<Job>, on_done: Rc<dyn Fn
         let job = job.clone();
         cancel.connect_clicked(move |b| {
             job.cancel.store(true, Relaxed);
+            job.pw_cv.notify_all();
             kill_group(job.pid.load(Relaxed));
             b.set_sensitive(false);
         });
@@ -397,7 +554,15 @@ fn show_job(parent: &gtk::Window, title: &str, job: Arc<Job>, on_done: Rc<dyn Fn
     win.set_child(Some(&root));
     win.present();
     let parent = parent.clone();
+    let pw_open = Rc::new(std::cell::Cell::new(false));
     glib::timeout_add_local(Duration::from_millis(100), move || {
+        if !pw_open.get() {
+            let ask = job.pw_ask.lock().unwrap().as_ref().map(|a| (a.archive.clone(), a.wrong));
+            if let Some((archive, wrong)) = ask {
+                pw_open.set(true);
+                password_dialog(&parent, &archive, wrong, job.clone(), pw_open.clone());
+            }
+        }
         cur.set_text(&job.status.lock().unwrap());
         if job.pulse.load(Relaxed) {
             bar.pulse();
@@ -783,4 +948,18 @@ fn labeled(caption: &str, widget: &impl IsA<gtk::Widget>) -> gtk::Box {
     widget.set_hexpand(true);
     b.append(widget);
     b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::password_error;
+
+    #[test]
+    fn detects_password_errors() {
+        assert!(password_error("ERROR: Wrong password : segredo.txt"));
+        assert!(password_error("Cannot open encrypted archive. Wrong password?"));
+        assert!(password_error("ERROR: Data Error in encrypted file. Wrong password?"));
+        assert!(!password_error("ERROR: CRC Failed : arquivo.txt"));
+        assert!(!password_error(""));
+    }
 }

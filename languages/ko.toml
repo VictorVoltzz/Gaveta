@@ -244,6 +244,10 @@
 "arc_bad_name" = "이름은 비울 수 없고 폴더를 담을 수 없습니다."
 "arc_inside" = "압축 파일이 압축하는 내용 안에 생깁니다."
 "arc_help" = "Gaveta는 7-Zip을 쓰고 실제 진행률을 보여 줍니다. 다른 도구는 자기 창을 엽니다. 설치되지 않은 것은 표시됩니다."
+"arc_password_title" = "비밀번호 필요"
+"arc_password_ask" = "“{name}”은(는) 비밀번호로 보호되어 있습니다. 압축을 풀려면 비밀번호를 입력하세요:"
+"arc_password_wrong" = "비밀번호가 올바르지 않습니다. 다시 시도하세요."
+"arc_password_label" = "비밀번호:"
 
 "link_target_label" = "링크 대상:"
 "link_target_failed" = "링크 대상을 바꿀 수 없습니다."

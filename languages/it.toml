@@ -244,6 +244,10 @@
 "arc_bad_name" = "Il nome non può essere vuoto né contenere una cartella."
 "arc_inside" = "L’archivio verrebbe creato dentro ciò che si sta comprimendo."
 "arc_help" = "Gaveta usa 7-Zip e mostra l’avanzamento reale. Un altro strumento apre la propria finestra. Quelli non installati sono indicati."
+"arc_password_title" = "Password richiesta"
+"arc_password_ask" = "“{name}” è protetto da password. Inserisci la password per estrarlo:"
+"arc_password_wrong" = "Password errata. Riprova."
+"arc_password_label" = "Password:"
 
 "link_target_label" = "Destinazione del collegamento:"
 "link_target_failed" = "Impossibile modificare la destinazione del collegamento."

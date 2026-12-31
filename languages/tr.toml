@@ -244,6 +244,10 @@
 "arc_bad_name" = "Ad boş olamaz ve klasör içeremez."
 "arc_inside" = "Arşiv, sıkıştırılanların içine düşerdi."
 "arc_help" = "Gaveta 7-Zip kullanır ve gerçek ilerlemeyi gösterir. Başka bir araç kendi penceresini açar. Yüklü olmayanlar işaretlidir."
+"arc_password_title" = "Parola gerekli"
+"arc_password_ask" = "“{name}” parola korumalı. Çıkarmak için parolayı girin:"
+"arc_password_wrong" = "Yanlış parola. Tekrar deneyin."
+"arc_password_label" = "Parola:"
 
 "link_target_label" = "Bağlantı hedefi:"
 "link_target_failed" = "Bağlantı hedefi değiştirilemedi."

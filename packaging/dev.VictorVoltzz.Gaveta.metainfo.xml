@@ -54,6 +54,11 @@
   </keywords>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.1.9" date="2026-12-31">
+      <description>
+        <p>Extracting a password-protected archive now asks for the password instead of failing.</p>
+      </description>
+    </release>
     <release version="1.1.8" date="2026-12-30">
       <description>
         <p>Folder thumbnail mosaics no longer stay incomplete when some videos fail to generate thumbnails.</p>
