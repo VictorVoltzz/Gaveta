@@ -399,18 +399,25 @@ fn probe_archive(bin: &Path, cwd: &Path, archive: &Path) -> (bool, Vec<String>) 
     let Ok(out) = out else { return (false, vec![]) };
     let text = String::from_utf8_lossy(&out.stdout);
     let err = String::from_utf8_lossy(&out.stderr);
-    let mut encrypted = password_error(&err) || password_error(&text);
+    parse_probe(&text, &err)
+}
+
+fn parse_probe(text: &str, err: &str) -> (bool, Vec<String>) {
+    let mut encrypted = password_error(err) || password_error(text);
     let mut tops: Vec<String> = vec![];
+    let mut first_path = true;
     for line in text.lines() {
         let line = line.trim();
         if line == "Encrypted = +" { encrypted = true; }
         if let Some(path) = line.strip_prefix("Path = ") {
-            // a primeira ocorrência é o próprio arquivo; as seguintes são os itens
+            // a primeira ocorrência é o próprio arquivo (caminho absoluto: o topo seria
+            // vazio e ele nem entrava na lista, então remover o primeiro item da lista
+            // descartava o primeiro item de verdade); as seguintes são os itens
+            if first_path { first_path = false; continue; }
             let top = path.split(['/', '\\']).next().unwrap_or("").to_string();
             if !top.is_empty() && !tops.contains(&top) { tops.push(top); }
         }
     }
-    if tops.len() > 1 { tops.remove(0); }
     (encrypted, tops)
 }
 
@@ -952,7 +959,7 @@ fn labeled(caption: &str, widget: &impl IsA<gtk::Widget>) -> gtk::Box {
 
 #[cfg(test)]
 mod tests {
-    use super::password_error;
+    use super::{parse_probe, password_error};
 
     #[test]
     fn detects_password_errors() {
@@ -961,5 +968,19 @@ mod tests {
         assert!(password_error("ERROR: Data Error in encrypted file. Wrong password?"));
         assert!(!password_error("ERROR: CRC Failed : arquivo.txt"));
         assert!(!password_error(""));
+    }
+
+    #[test]
+    fn probe_keeps_first_item_top() {
+        // caminho absoluto do arquivo: o primeiro item de topo não pode ser descartado
+        let text = "Path = /home/victor/teste.zip\nType = zip\n----------\n\
+                    Path = pasta/a.txt\nEncrypted = +\nPath = b.txt\nEncrypted = +\n";
+        let (encrypted, tops) = parse_probe(text, "");
+        assert!(encrypted);
+        assert_eq!(tops, vec!["pasta".to_string(), "b.txt".to_string()]);
+        // cabeçalho cifrado: só o próprio arquivo é listado, nenhum item
+        let (encrypted, tops) = parse_probe("Path = /home/victor/teste.7z\n", "Cannot open encrypted archive. Wrong password?");
+        assert!(encrypted);
+        assert!(tops.is_empty());
     }
 }
