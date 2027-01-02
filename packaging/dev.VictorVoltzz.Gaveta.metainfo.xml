@@ -54,6 +54,11 @@
   </keywords>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.1.11" date="2027-01-02">
+      <description>
+        <p>Partial-file cleanup after a wrong archive password can no longer remove unrelated files.</p>
+      </description>
+    </release>
     <release version="1.1.10" date="2027-01-01">
       <description>
         <p>Fixed cleanup of partial files after a wrong archive password.</p>

@@ -414,8 +414,11 @@ fn parse_probe(text: &str, err: &str) -> (bool, Vec<String>) {
             // vazio e ele nem entrava na lista, então remover o primeiro item da lista
             // descartava o primeiro item de verdade); as seguintes são os itens
             if first_path { first_path = false; continue; }
-            let top = path.split(['/', '\\']).next().unwrap_or("").to_string();
-            if !top.is_empty() && !tops.contains(&top) { tops.push(top); }
+            // itens podem vir como "./arquivo" ou "/arquivo": o topo real é o primeiro
+            // componente que não é vazio nem "." nem ".." (senão o parcial não é limpo)
+            let Some(top) = path.split(['/', '\\']).find(|c| !matches!(*c, "" | "." | "..")) else { continue };
+            let top = top.to_string();
+            if !tops.contains(&top) { tops.push(top); }
         }
     }
     (encrypted, tops)
@@ -427,13 +430,34 @@ fn top_names(dest: &Path) -> Vec<String> {
 
 // Apaga o que uma tentativa com senha errada criou no destino (só nomes novos vindos do arquivo;
 // sem listagem — cabeçalho cifrado — apaga os nomes novos, que só podem ser da tentativa).
+// O nome novo é parcial da tentativa? Com listagem, só o próprio item de topo ou a
+// renomeação do `-aou` (nome_1.ext, nome_2.ext...): um "a_backup.txt" alheio ao lado
+// de um "a.txt" do arquivo não pode ser apagado. Sem listagem (cabeçalho cifrado),
+// qualquer nome novo é da tentativa — quem chama protege o que já existia antes dela.
+fn partial_name(name: &str, tops: &[String]) -> bool {
+    if tops.is_empty() { return true; }
+    tops.iter().any(|t| {
+        if name == t { return true; }
+        let (stem, ext) = match t.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s, Some(e)),
+            _ => (t.as_str(), None),
+        };
+        let Some(rest) = name.strip_prefix(stem).and_then(|r| r.strip_prefix('_')) else { return false };
+        let digits = match ext {
+            Some(e) => match rest.strip_suffix(e).and_then(|r| r.strip_suffix('.')) {
+                Some(d) => d,
+                None => return false,
+            },
+            None => rest,
+        };
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
 fn clean_partial(dest: &Path, before: &[String], tops: &[String]) {
     for name in top_names(dest) {
         if before.contains(&name) { continue; }
-        let from_archive = tops.is_empty() || tops.iter().any(|t| {
-            name == *t || name.starts_with(&format!("{}_", t.rsplit_once('.').map(|(s, _)| s).unwrap_or(t)))
-        });
-        if !from_archive { continue; }
+        if !partial_name(&name, tops) { continue; }
         let p = dest.join(&name);
         if p.is_dir() && !p.is_symlink() { let _ = fs::remove_dir_all(&p); } else { let _ = fs::remove_file(&p); }
     }
@@ -456,7 +480,11 @@ fn extract_with_7z(bin: &Path, archives: &[PathBuf], to_folder: bool, job: &Job)
             o, archive.display().to_string(),
         ];
         let (encrypted, tops) = probe_archive(bin, &parent, archive);
-        let before = top_names(&dest);
+        // foto do destino tirada logo antes de cada tentativa (não antes da sonda nem
+        // do diálogo): arquivo que o usuário criar no destino enquanto a sonda roda ou
+        // o diálogo de senha espera não é parcial nosso e não pode ser apagado na
+        // limpeza — sem listagem (cabeçalho cifrado) a limpeza apaga todo nome novo.
+        let mut before = top_names(&dest);
         if !encrypted {
             match run_7z(bin, &parent, &args, job, i as u64, n) {
                 Ok(()) => { if to_folder { made.push(dest); } continue; }
@@ -474,6 +502,9 @@ fn extract_with_7z(bin: &Path, archives: &[PathBuf], to_folder: bool, job: &Job)
                 if to_folder && !dest_existed { let _ = fs::remove_dir(&dest); }
                 break;
             };
+            for name in top_names(&dest) {
+                if !before.contains(&name) { before.push(name); }
+            }
             match run_7z_pw(bin, &parent, &args, job, i as u64, n, Some(&pw)) {
                 Ok(()) => { if to_folder { made.push(dest.clone()); } break; }
                 Err(e) if password_error(&e) && !job.cancel.load(Relaxed) => {
@@ -959,7 +990,7 @@ fn labeled(caption: &str, widget: &impl IsA<gtk::Widget>) -> gtk::Box {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_probe, password_error};
+    use super::{parse_probe, partial_name, password_error};
 
     #[test]
     fn detects_password_errors() {
@@ -982,5 +1013,26 @@ mod tests {
         let (encrypted, tops) = parse_probe("Path = /home/victor/teste.7z\n", "Cannot open encrypted archive. Wrong password?");
         assert!(encrypted);
         assert!(tops.is_empty());
+        // itens com "./" ou "/" na frente: o topo é o primeiro componente real
+        let text = "Path = /home/victor/teste.zip\n----------\nPath = ./a.txt\nEncrypted = +\nPath = /pasta/b.txt\nEncrypted = +\n";
+        let (_, tops) = parse_probe(text, "");
+        assert_eq!(tops, vec!["a.txt".to_string(), "pasta".to_string()]);
+    }
+
+    #[test]
+    fn partial_name_only_matches_archive_tops_and_aou_renames() {
+        let tops = vec!["a.txt".to_string(), "pasta".to_string(), "README".to_string()];
+        assert!(partial_name("a.txt", &tops));
+        assert!(partial_name("a_1.txt", &tops));
+        assert!(partial_name("a_12.txt", &tops));
+        assert!(partial_name("pasta_1", &tops));
+        assert!(partial_name("README_2", &tops));
+        // vizinhos parecidos não são parciais
+        assert!(!partial_name("a_backup.txt", &tops));
+        assert!(!partial_name("a_1.txt.bak", &tops));
+        assert!(!partial_name("pasta_nova", &tops));
+        assert!(!partial_name("outro.txt", &tops));
+        // sem listagem (cabeçalho cifrado), todo nome novo conta
+        assert!(partial_name("qualquer", &[]));
     }
 }
